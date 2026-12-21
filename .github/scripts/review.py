@@ -450,7 +450,7 @@ def post_status_comment(
     request_comment_id: int | None = None,
     deadline=None,
 ) -> int | None:
-    body = "### 🤖 huy reviewer — trạng thái model\n\n"
+    body = "### 🤖 Gwen — trạng thái model\n\n"
     if request_comment_id:
         body += (
             f"Trả lời [yêu cầu review](https://github.com/{repo}/pull/{pr_number}"
@@ -561,7 +561,7 @@ def _run_pr_review(
                 continue
             message += (
                 "Chưa có review được đăng. Đã dừng ở model cuối hoặc lỗi không cho phép fallback. "
-                "Bạn có thể thử lại bằng `@huy-reviewer review`."
+                "Bạn có thể thử lại bằng `@gwen review`."
             )
             progress.track_status(post_status_comment(
                 repo, pr_number, headers, message, request_comment_id, deadline=deadline,

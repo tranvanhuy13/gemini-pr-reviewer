@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import time
 
 import jwt
@@ -13,10 +14,11 @@ from review import DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, ru
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
 
-app = FastAPI(title="huy reviewer", version="1.1.0")
+app = FastAPI(title="Gwen", version="1.1.0")
 
-TRIGGER_KEYWORD = os.getenv("TRIGGER_KEYWORD", "@huy-reviewer review").lower()
-TRIGGER_KEYWORDS = {TRIGGER_KEYWORD, "@huy-reviewer review", "@gemini-bot review"}
+REVIEW_COMMAND = re.compile(
+    r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:review|rv)(?![\w-])", re.IGNORECASE,
+)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
 ALLOWED_USERS = {
     u.strip().lower()
@@ -150,7 +152,7 @@ async def webhook(
         return {"status": "ignored", "reason": f"unauthorized_sender={sender_login}"}
 
     comment_body = (data.get("comment") or {}).get("body") or ""
-    if not any(keyword in comment_body.lower() for keyword in TRIGGER_KEYWORDS if keyword):
+    if not REVIEW_COMMAND.search(comment_body):
         return {"status": "ignored", "reason": "no_trigger"}
 
     repo = (data.get("repository") or {}).get("full_name")
