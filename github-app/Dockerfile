@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r re
 
 COPY github-app/app.py .
 COPY .github/scripts/review.py .
+COPY .github/scripts/review_context.py .
 
 ENV PORT=8080
 EXPOSE 8080
