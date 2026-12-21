@@ -144,8 +144,9 @@ class ReviewProgress:
         elif status == "daily_quota_exhausted":
             message = f"⏸️ **Đã dừng:** tất cả model đã hết quota ngày. Chưa có kết quả {self.task} mới."
         elif status == "unavailable":
-            message = (f"⚠️ **Model `{result.get('model', self.model)}` chưa khả dụng.** "
-                       "Đã dừng chờ; xem comment tình trạng model để biết chi tiết.")
+            message = result.get("message") or (
+                f"⚠️ **Model `{result.get('model', self.model)}` chưa khả dụng.** Đã dừng chờ."
+            )
         elif status == "skipped":
             message = f"ℹ️ **Không có diff phù hợp cho {self.task}.** Tác vụ đã kết thúc."
         elif status == "budget_exhausted":
