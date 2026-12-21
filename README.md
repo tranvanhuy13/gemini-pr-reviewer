@@ -41,7 +41,7 @@ Source context có giới hạn: tối đa 20 file, 100 KB/file, tổng 60.000 k
 
 ### Tiền xử lý bằng CI
 
-Workflow [Python checks](.github/workflows/ci.yml) chạy trên PR và khi push `main`: Ruff kiểm tra lỗi cú pháp/tên chưa định nghĩa, mypy kiểm tra kiểu trong backend/module, rồi chạy toàn bộ unittest hiện có. Cấu hình nằm trong `pyproject.toml`; dependency phát triển nằm trong `requirements-dev.txt`. Chưa bật kiểm tra format toàn repo.
+Workflow [Python checks](.github/workflows/ci.yml) chạy trên PR và khi push `main`: Ruff kiểm tra lỗi cú pháp/tên chưa định nghĩa, mypy kiểm tra kiểu trong backend/module, rồi chạy toàn bộ unittest hiện có. Cấu hình nằm trong `ruff.toml` và `mypy.ini`; dependency phát triển nằm trong `requirements-dev.txt`. Chưa bật kiểm tra format toàn repo.
 
 CI checkout đúng head SHA, dùng token chỉ đọc, không giữ credential trong checkout và không cấp secret ứng dụng cho test. Workflow vẫn upload artifact `gwen-ci-context` khi bước kiểm tra thất bại. `00-summary.json` chứa SHA/repository, trạng thái từng công cụ và finding có `tool`, `rule_id`, `path`, `line`, `message`, `head_sha`; log có giới hạn kích thước, artifact lưu 7 ngày. Lỗi cài dependencies trước khi chạy checks có thể khiến chưa có báo cáo.
 
@@ -123,6 +123,8 @@ Installation cần chấp nhận quyền mới nếu vừa bổ sung Actions. Tr
 ### 2. Deploy lên Vercel
 
 Import repo với **Root Directory** là gốc repo và framework **FastAPI**. Không đặt Dockerfile, Build Command hoặc Output Directory. `app.py` nạp ứng dụng dùng chung trong `github-app/app.py`; `vercel.json` đóng gói các module review.
+
+Dependency runtime được khai báo trong `requirements.txt`. Giữ cấu hình công cụ CI trong `ruff.toml`/`mypy.ini`: nếu thêm `pyproject.toml`, cần khai báo đầy đủ dependency runtime ở đó vì Vercel có thể chọn file này thay cho `requirements.txt`. Thiếu PyJWT sẽ làm app dừng ngay khi import, trước khi tạo comment loading cho cả review và testcase.
 
 Cấu hình các biến môi trường cho Production/Preview:
 
