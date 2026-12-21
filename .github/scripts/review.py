@@ -6,11 +6,20 @@ from typing import Literal
 
 import requests
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
 MAX_DIFF_CHARS = 120_000
+ALLOWED_FREE_MODELS = frozenset({
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+})
+MAX_EST_INPUT_TOKENS = 40_000
+MAX_OUTPUT_TOKENS = 4_096
 
 
 class ReviewComment(BaseModel):
@@ -163,7 +172,28 @@ def strip_markdown_fences(text: str) -> str:
     return text.strip()
 
 
+def enforce_zero_cost_guard(model: str, diff_text: str) -> None:
+    if model not in ALLOWED_FREE_MODELS:
+        print(
+            f"[COST_GUARD] Model '{model}' không nằm trong danh sách miễn phí được phép: "
+            f"{sorted(ALLOWED_FREE_MODELS)}. Dừng an toàn.",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+
+    est_input_tokens = len(diff_text) // 3
+    if est_input_tokens > MAX_EST_INPUT_TOKENS:
+        print(
+            f"[COST_GUARD] Ước tính input tokens ({est_input_tokens}) vượt giới hạn "
+            f"{MAX_EST_INPUT_TOKENS}. Dừng an toàn.",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+
+
 def call_gemini_review(api_key: str, pr_title: str, pr_body: str, diff_text: str) -> ReviewResult:
+    enforce_zero_cost_guard(GEMINI_MODEL, diff_text)
+
     client = genai.Client(api_key=api_key)
     user_prompt = (
         f"PR Title: {pr_title}\n"
@@ -171,16 +201,26 @@ def call_gemini_review(api_key: str, pr_title: str, pr_body: str, diff_text: str
         f"Diff:\n{diff_text}"
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-            response_mime_type="application/json",
-            response_schema=ReviewResult,
-        ),
-    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.2,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
+                response_mime_type="application/json",
+                response_schema=ReviewResult,
+            ),
+        )
+    except errors.ClientError as exc:
+        if exc.code == 429:
+            print(
+                f"[COST_GUARD] Nhận lỗi 429 (rate limit/quota) từ Gemini API: {exc}. Dừng an toàn.",
+                file=sys.stderr,
+            )
+            sys.exit(0)
+        raise
 
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
