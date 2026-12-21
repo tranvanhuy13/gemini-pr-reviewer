@@ -36,13 +36,6 @@ def proposal(**updates):
 
 
 class ProposalTests(unittest.TestCase):
-    def test_prompt_budget_includes_json_escaping(self):
-        payload = {"diff": '"' * 20_000, "source_context": {
-            "files": {"file.py": '"' * 60_000}, "notes": []}}
-        prompt = tc.bounded_prompt(payload)
-        self.assertLess(len(prompt) + len(tc.SYSTEM_PROMPT), 110_000)
-        self.assertTrue(payload["diff_truncated"])
-
     def validate(self, tests):
         return tc.validate_proposals(tc.TestcaseResult(tests=tests), SOURCE["files"], PR["body"], HUNKS)
 
@@ -81,6 +74,16 @@ class ProposalTests(unittest.TestCase):
         item = proposal(contract_source="pagination.py", contract_excerpt="def paginate(size):")
         self.assertEqual(len(self.validate([item]).tests), 1)
 
+    def test_contract_cannot_be_invented_across_omitted_source_or_description(self):
+        item = proposal(contract_source="pagination.py", contract_excerpt="first\nlast")
+        result = tc.validate_proposals(tc.TestcaseResult(tests=[item]),
+                                      {"pagination.py": ["first", "last"]}, PR["body"], HUNKS)
+        self.assertEqual(result.tests, [])
+        item = proposal(contract_excerpt="first\n\nlast")
+        result = tc.validate_proposals(tc.TestcaseResult(tests=[item]), SOURCE["files"],
+                                      "first\n\nlast", HUNKS, original_description="first\n\nomitted\n\nlast")
+        self.assertEqual(result.tests, [])
+
     def test_output_is_bounded_and_model_text_cannot_escape_code_fence(self):
         code = proposal().test_code + '\n# ```\n# @someone\n'
         item = proposal(test_code=code, explanation="<script>@someone</script>")
@@ -112,15 +115,16 @@ class TestcaseIntegrationTests(unittest.TestCase):
         token.assert_called_once_with(10)
         run.assert_called_once_with("owner/repo", 1, "token", "test-key", app.github_app.GEMINI_MODEL, 456)
 
-    def run_job(self, model_effect=None, stale=False):
+    def run_job(self, model_effect=None, stale=False, artifacts=None, source=None):
         progress = MagicMock()
         current = {**PR, "head": {**PR["head"], "sha": "b" * 40}} if stale else PR
         model_effect = model_effect or [tc.TestcaseResult(tests=[proposal()])]
         with patch.object(tc, "get_pr_info", side_effect=[PR, current]), patch.object(
-            tc, "get_pr_files", return_value=[]
-        ), patch.object(tc, "build_diff_payload", return_value=("diff", HUNKS)), patch.object(
-            tc, "get_source_context", return_value=SOURCE
-        ), patch.object(tc, "get_artifact_context", return_value=ARTIFACTS), patch.object(
+            tc, "get_pr_files", return_value=[{"filename": "pagination.py", "status": "modified",
+                "patch": "@@ -1,2 +1,2 @@\n def paginate(size):\n-    return 10\n+    return 10 / size"}]
+        ), patch.object(
+            tc, "get_source_context", return_value=source if source is not None else SOURCE
+        ), patch.object(tc, "get_artifact_context", return_value=artifacts if artifacts is not None else ARTIFACTS), patch.object(
             tc, "call_gemini_json", side_effect=model_effect
         ) as model, patch.object(tc.requests, "post") as post:
             outcome = tc._run("owner/repo", 1, {}, "key", tc.DEFAULT_GEMINI_MODEL,
@@ -128,11 +132,49 @@ class TestcaseIntegrationTests(unittest.TestCase):
         post.assert_not_called()
         return outcome, model, progress
 
+    def test_all_changed_lines_diagnosed_by_ci_skip_generation(self):
+        from test_testcase_selection import report
+        outcome, model, _ = self.run_job(artifacts=report(path="pagination.py", line=2))
+        model.assert_not_called()
+        self.assertEqual(outcome["usage"]["model_calls"], 0)
+        self.assertEqual(outcome["usage"]["excluded_static_lines"], 1)
+
+    def test_one_context_expansion_then_minimal_test(self):
+        source = {"files": {"pagination.py": SOURCE["files"]["pagination.py"] + "\ndef policy():\n    return 25\n"}, "notes": []}
+        request = tc.TestcaseResult(context_requests=[tc.ContextRequest(path="pagination.py", symbol="policy")])
+        outcome, model, _ = self.run_job([request, tc.TestcaseResult(tests=[proposal()])], source=source)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(outcome["usage"]["context_expansions"], 1)
+        self.assertEqual(outcome["test_count"], 1)
+        self.assertIn("def policy", model.call_args.args[1])
+        self.assertNotIn("def policy", model.call_args_list[0].args[1])
+
+    def test_unknown_context_request_does_not_spend_another_call(self):
+        request = tc.TestcaseResult(context_requests=[tc.ContextRequest(path="other.py", symbol="missing")])
+        outcome, model, _ = self.run_job([request])
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(outcome["test_count"], 0)
+
+    def test_fallback_is_included_in_total_call_budget(self):
+        errors = [tc.DailyQuotaExceeded("quota")] * 5
+        outcome, model, _ = self.run_job(errors)
+        self.assertEqual(model.call_count, tc.MAX_MODEL_CALLS)
+        self.assertEqual(outcome["usage"]["model_calls"], tc.MAX_MODEL_CALLS)
+        for call in model.call_args_list:
+            self.assertEqual(call.kwargs["attempts"], 1)
+
+    def test_validation_rejection_does_not_trigger_repair_calls(self):
+        outcome, model, _ = self.run_job([tc.TestcaseResult(tests=[proposal(contract_excerpt="Invented")])])
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(outcome["usage"]["accepted_proposals"], 0)
+
     def test_ci_and_source_are_sent_and_only_issue_comment_is_posted(self):
         outcome, model, progress = self.run_job()
         payload = json.loads(model.call_args.args[1])
-        self.assertEqual(payload["source_context"], SOURCE)
-        self.assertEqual(payload["artifact_context"], ARTIFACTS)
+        self.assertEqual(payload["source_context"]["fragments"][0]["text"], SOURCE["files"]["pagination.py"].rstrip())
+        self.assertEqual(payload["ci_context"]["checks"], [])
+        self.assertNotIn("artifact_context", payload)
+        self.assertEqual(payload["candidates"][0]["changed_lines"], [2])
         self.assertEqual(outcome["test_count"], 1)
         progress.publish.assert_called_once()
         self.assertIn("Test đề xuất", progress.publish.call_args.args[0])
@@ -172,7 +214,8 @@ class TestcaseIntegrationTests(unittest.TestCase):
 
 
 class TestcaseLifecycleTests(unittest.TestCase):
-    def run_snapshot(self, error_status=None, model_payload=None, loading_missing=False, context_error=None):
+    def run_snapshot(self, error_status=None, model_payload=None, loading_missing=False, context_error=None,
+                     usage_metadata=None, continuation=False):
         original = review.genai.Client
         self.wire_requests = []
         self.final_outcome = None
@@ -188,9 +231,11 @@ class TestcaseLifecycleTests(unittest.TestCase):
                     "code": error_status, "status": "INVALID_ARGUMENT", "message": "Invalid response schema",
                 }})
             content = model_payload if model_payload is not None else tc.TestcaseResult(tests=[proposal()]).model_dump_json()
-            return httpx.Response(200, json={"candidates": [{"content": {
+            first_continuation = continuation and len(self.wire_requests) == 1
+            return httpx.Response(200, json={"usageMetadata": usage_metadata, "candidates": [{"content": {
                 "role": "model", "parts": [{"text": content}],
-            }, "finishReason": "STOP"}]})
+            }, "finishReason": "CONTINUATION" if first_continuation else "STOP",
+                **({"continuationToken": "dG9rZW4="} if first_continuation else {})}]})
 
         def client(**kwargs):
             kwargs["http_options"].httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
@@ -232,6 +277,36 @@ class TestcaseLifecycleTests(unittest.TestCase):
         self.assertNotIn("gwen-loading.png", body)
         self.assertTrue(update.call_args.args[0].endswith("/99"))
         delete.assert_not_called()
+
+    def test_provider_token_metadata_is_reported_without_estimating_missing_usage(self):
+        self.run_snapshot(usage_metadata={"promptTokenCount": 80, "candidatesTokenCount": 15,
+                                          "thoughtsTokenCount": 5, "totalTokenCount": 100})
+        usage = self.final_outcome["usage"]
+        self.assertTrue(usage["usage_complete"])
+        self.assertEqual(usage["known_total_tokens"], 100)
+        self.assertEqual(usage["tokens_per_accepted_proposal"], 100)
+        self.assertEqual(usage["calls"][0]["thinking_tokens"], 5)
+
+    def test_missing_metadata_remains_explicitly_unknown(self):
+        self.run_snapshot()
+        usage = self.final_outcome["usage"]
+        self.assertFalse(usage["usage_complete"])
+        self.assertIsNone(usage["tokens_per_accepted_proposal"])
+
+    def test_actual_http_attempts_are_bounded_across_fallback(self):
+        post, _, _ = self.run_snapshot(error_status=503)
+        post.assert_called_once()
+        self.assertEqual(len(self.wire_requests), tc.MAX_MODEL_CALLS)
+        self.assertEqual(self.final_outcome["usage"]["model_calls"], tc.MAX_MODEL_CALLS)
+        self.assertFalse(self.final_outcome["usage"]["usage_complete"])
+        self.assertTrue(all(call["sdk_attempt_limit"] == 1 for call in self.final_outcome["usage"]["calls"]))
+
+    def test_sdk_cannot_spend_hidden_continuation_requests(self):
+        post, update, _ = self.run_snapshot(continuation=True)
+        post.assert_called_once()
+        self.assertEqual(len(self.wire_requests), 1)
+        self.assertEqual(self.final_outcome["reason"], "incomplete_response")
+        self.assertIn("chưa hoàn tất", update.call_args.kwargs["json"]["body"])
 
     def test_api_400_leaves_one_explanatory_error_comment(self):
         post, update, delete = self.run_snapshot(error_status=400)
@@ -278,6 +353,30 @@ class TestcaseLifecycleTests(unittest.TestCase):
 
 
 class SourceContextTests(unittest.TestCase):
+    def test_loader_does_not_fetch_unrelated_tests_or_global_config(self):
+        def respond(url, **kwargs):
+            path = url.split("/contents/")[1]
+            contents = {"quiz.py": "def score(n):\n    return n // 4\n",
+                        "tests/test_quiz.py": "from quiz import score\ndef test_score():\n    assert score(4) == 1\n",
+                        "tests/conftest.py": "def fixture():\n    return 1\n"}
+            if path == "tests":
+                return self.response([{"type": "file", "path": "tests/" + name, "name": name}
+                                      for name in ("test_quiz.py", "test_unrelated.py", "conftest.py")])
+            if path not in contents:
+                response = self.response({})
+                response.raise_for_status.side_effect = requests.HTTPError("404")
+                return response
+            content = contents[path].encode()
+            return self.response({"type": "file", "size": len(content), "encoding": "base64",
+                                  "content": base64.b64encode(content).decode()})
+        with patch.object(context.requests, "get", side_effect=respond) as get:
+            result = context.get_source_context(PR, [{"filename": "quiz.py", "testcase_lines": [2]}], {}, time.monotonic() + 30)
+        urls = " ".join(call.args[0] for call in get.call_args_list)
+        self.assertNotIn("test_unrelated.py", urls)
+        self.assertNotIn("README.md", urls)
+        self.assertNotIn("requirements.txt", urls)
+        self.assertIn("tests/test_quiz.py", result["files"])
+
     def response(self, data):
         response = MagicMock(status_code=200)
         response.__enter__.return_value = response

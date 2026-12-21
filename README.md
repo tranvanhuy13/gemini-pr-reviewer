@@ -41,7 +41,13 @@ Loading, liên kết trả lời và thông báo lỗi của `testcase`/`tc`/`te
 
 Trước khi đăng kết quả, bot đọc lại head. Nếu PR đã đổi commit, comment ghi **stale**, giữ SHA cũ và hướng dẫn gọi lại. Đây là kiểm tra tại thời điểm công bố, không khóa PR khỏi cập nhật tiếp theo.
 
-Source context có giới hạn: tối đa 20 file, 100 KB/file, tổng 60.000 ký tự và 25 giây; đọc file Python thay đổi, một số cấu hình/README, test trực tiếp trong `tests/` và import cục bộ đơn giản. Chưa hỗ trợ mọi cấu trúc package, fixture lồng nhau hoặc ngôn ngữ khác. Test sinh ra tối đa 10.000 ký tự/test; context/diff có thể bị rút gọn theo ngân sách.
+Gwen tiền xử lý bằng máy trước khi gọi model: chuẩn hóa CI, loại đúng dòng thêm mới đã có chẩn đoán tĩnh, rồi dùng AST chọn tối đa 3 hàm/method hoặc hằng số thay đổi. Model nhận các symbol nguyên vẹn, import/helper/nơi gọi trực tiếp và test/fixture liên quan; không nhận toàn bộ diff, file hay log CI thô. Một dòng có lỗi CI không khiến cả hàm bị bỏ qua. Nếu không còn candidate phù hợp, bot không gọi model và nêu rõ lý do.
+
+Phần đọc source vẫn có giới hạn 20 file, 100 KB/file, tổng 60.000 ký tự và 25 giây. Bot đọc Python thay đổi, test được sửa trong PR hoặc có tên liên quan module, import cục bộ trực tiếp và tài liệu Markdown được nhắc bằng đường dẫn tương đối trong description; không mặc định đọc mọi test/config/README. Prompt dùng tối đa khoảng 24.000 ký tự cho các fragment source đã serialize; symbol vượt ngân sách được hoãn toàn bộ thay vì cắt giữa hàm. Description được chọn theo đoạn nguyên vẹn liên quan, tối đa 4.000 ký tự.
+
+Mặc định các candidate được gộp trong một lượt sinh test. Nếu model trả `tests` rỗng và chỉ rõ `context_requests` trong danh mục symbol đã đọc, bot bổ sung context đúng symbol đó rồi thử thêm một lần. Không đọc URL hoặc file tùy ý theo yêu cầu model, không tự gọi model sửa test bị validation loại. Tổng tối đa 3 lượt gọi cho mỗi yêu cầu testcase, tính chung fallback và lượt bổ sung; mỗi lượt testcase tắt retry SDK và automatic continuation (với SDK hỗ trợ) để tránh tăng số request ngoài ngân sách. Phản hồi `CONTINUATION`/`MAX_TOKENS` được báo chưa hoàn tất, không công bố test dở dang. Luồng review thường giữ retry/fallback hiện có.
+
+Chưa hỗ trợ đầy đủ import động, cấu trúc package/fixture phức tạp, thay đổi chỉ xóa code hoặc ngôn ngữ khác. Khi thiếu context/contract, bot nêu giới hạn thay vì đoán. Test sinh ra tối đa 10.000 ký tự/test.
 
 ### Tiền xử lý bằng CI
 
@@ -49,7 +55,7 @@ Workflow [Python checks](.github/workflows/ci.yml) chạy trên PR và khi push 
 
 CI checkout đúng head SHA, dùng token chỉ đọc, không giữ credential trong checkout và không cấp secret ứng dụng cho test. Workflow vẫn upload artifact `gwen-ci-context` khi bước kiểm tra thất bại. `00-summary.json` chứa SHA/repository, trạng thái từng công cụ và finding có `tool`, `rule_id`, `path`, `line`, `message`, `head_sha`; log có giới hạn kích thước, artifact lưu 7 ngày. Lỗi cài dependencies trước khi chạy checks có thể khiến chưa có báo cáo.
 
-Lệnh testcase dùng báo cáo CI của đúng commit để tránh đề xuất lại lỗi lint/type/test đã báo và tập trung vào hành vi còn thiếu test. Đây là hướng dẫn cho model, không phải bộ khử trùng lặp tuyệt đối. Báo cáo có thể bị rút gọn; thiếu artifact hoặc thiếu quyền Actions thì bot nêu giới hạn và dùng context còn lại. Check pass, check fail và chưa kiểm tra là các trạng thái riêng; CI pass không xác nhận test mới đã chạy.
+Lệnh testcase chỉ dùng JSON summary hoàn chỉnh trong `gwen-ci-context` có SHA/repository trùng head. Kết quả được rút thành trạng thái công cụ và finding có vị trí; log thô không được gửi cho model. Chẩn đoán từ Ruff/mypy/Pyright chỉ loại đúng dòng đã báo khi check thất bại; báo cáo cũ, thiếu identity, sai cấu trúc hoặc bị cắt không được dùng để loại candidate. Với mỗi công cụ, ưu tiên summary mới nhất mà bot đọc được. Lỗi test không có mapping vị trí đáng tin cậy vẫn là context tham khảo, không tự loại cả hàm. Check pass, check fail và chưa kiểm tra là các trạng thái riêng; artifact vẫn là dữ liệu không đáng tin cậy, CI pass không xác nhận test mới đã chạy.
 
 Với repo khác cài Gwen, cần workflow tương ứng xuất artifact text/JSON của chính repo đó; workflow trong repo này không tự được cài sang repo đích. Đợi CI hoàn tất rồi gọi `@gwen tc` để dùng báo cáo mới.
 
@@ -183,6 +189,8 @@ python scripts/run_ci_checks.py
 
 Script chạy cả ba công cụ kể cả khi một check thất bại, trả exit code khác 0 nếu có check lỗi và ghi báo cáo vào `ci-reports/` (không commit). Có thể đặt `CI_HEAD_SHA`/`CI_HEAD_REPOSITORY`; nếu không đặt SHA thì dùng `git rev-parse HEAD`.
 
+Mỗi yêu cầu testcase ghi metrics JSON trong log: số candidate/dòng CI đã loại, ký tự source đã đọc/đã chọn, kích thước CI trước/sau chuẩn hóa, số lượt gọi model, thời gian từng lượt và token input/output/thinking/total do API báo. Tổng token đã biết cộng mọi lượt, gồm cả bổ sung và fallback; lượt lỗi thiếu metadata khiến `usage_complete=false`, không được coi là miễn phí. `tokens_per_accepted_proposal` chỉ tính khi có đủ metadata và ít nhất một test qua validation; đây chưa phải chi phí/test chạy thành công. Comment kết quả có bản tóm tắt gọn, không thêm comment metrics riêng. Test fixture kiểm tra giảm context; chưa có kết luận mức tiết kiệm quota thực tế trên project.
+
 Schema gửi qua `response_schema` được chuyển đổi riêng khỏi model Pydantic dùng để validate kết quả. Gemini Developer API đã trả HTTP 400 với `additional_properties` do `extra="forbid"` sinh ra, dù SDK vẫn serialize được. Adapter loại trường đó khỏi schema gửi đi ở cả object ngoài và object lồng nhau; ứng dụng vẫn dùng model gốc để chặn field thừa, đường dẫn sai và giới hạn kích thước. Regression tests chạy qua SDK thật với HTTP transport giả lập từ chối đúng field gây lỗi, rồi đi hết luồng source → kết quả model không rỗng → validation → một comment cuối. Chúng không gọi Gemini trực tiếp.
 
 Cấu trúc chính:
@@ -196,6 +204,7 @@ github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và g�
 .github/scripts/review_progress.py  Comment tiến trình và cleanup
 .github/scripts/testcase.py      Schema, sinh/validate test đề xuất và comment kết quả
 .github/scripts/testcase_context.py  Đọc source/test đúng head SHA, không thực thi
+.github/scripts/testcase_selection.py  Chuẩn hóa CI, chọn symbol/context bằng AST
 .github/workflows/ci.yml         Ruff, mypy, unittest và upload báo cáo
 scripts/run_ci_checks.py         Chạy checks và xuất JSON/log cho Gwen
 assets/                         APNG loading và GIF nguồn

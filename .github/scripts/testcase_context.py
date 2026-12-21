@@ -1,8 +1,10 @@
 """Bounded source snapshots for testcase generation; never execute PR code."""
 
 import base64
+import ast
 import json
 import re
+import sys
 import time
 from pathlib import PurePosixPath
 from typing import TypedDict
@@ -13,7 +15,6 @@ import requests
 MAX_FILES = 20
 MAX_FILE_BYTES = 100_000
 MAX_SOURCE_CHARS = 60_000
-CONFIG_FILES = ("pyproject.toml", "pytest.ini", "setup.cfg", "requirements.txt", "README.md")
 
 
 class SourceContext(TypedDict):
@@ -56,15 +57,24 @@ def get_source_context(pr_info, files, headers, deadline) -> SourceContext:
 
     candidates = [f["filename"] for f in files if f.get("filename", "").endswith(".py")
                   and f.get("status") != "removed"]
-    candidates += list(CONFIG_FILES)
-    # Read a bounded sample of existing tests to discover fixtures/import conventions.
+    stems = {PurePosixPath(path).stem for path in candidates}
+    # Discover related tests by module name, rather than reading an arbitrary sample.
     try:
         listing = read("tests")
         if isinstance(listing, list):
             candidates += [item["path"] for item in listing[:30]
-                           if item.get("type") == "file" and item.get("name", "").endswith(".py")]
+                           if item.get("type") == "file" and any(
+                               item.get("name") in (f"test_{stem}.py", f"{stem}_test.py") for stem in stems)]
+            if any(item.get("name") == "conftest.py" for item in listing[:30]):
+                candidates.append("tests/conftest.py")
     except (requests.RequestException, ValueError, TimeoutError):
         result["notes"].append("tests/ listing unavailable; test conventions may be incomplete")
+    # Conventional neighboring tests plus explicitly referenced local documentation.
+    for path in list(candidates):
+        if path.endswith(".py") and not PurePosixPath(path).name.startswith("test_"):
+            candidates.append(str(PurePosixPath(path).with_name(f"test_{PurePosixPath(path).stem}.py")))
+    description = (pr_info.get("body") or "")[:12_000]
+    candidates += [match[1] for match in re.finditer(r"`([\w./-]+\.md)`", description) if safe_path(match[1])][:3]
     used = 0
     seen: set[str] = set()
     for path in candidates:
@@ -89,10 +99,31 @@ def get_source_context(pr_info, files, headers, deadline) -> SourceContext:
                 continue
             result["files"][path] = content
             used += len(content)
-            # Follow local top-level imports only, within the same request budget.
+            # Fetch direct local imports, never an unbounded import closure.
             if path.endswith(".py"):
-                for match in re.finditer(r"^(?:from|import) ([A-Za-z_]\w*)(?:\s|\.|$)", content, re.M):
-                    candidates.append(str(PurePosixPath(path).parent / (match[1] + ".py")))
+                try:
+                    tree = ast.parse(content)
+                except (SyntaxError, ValueError, RecursionError):
+                    continue
+                if path in {file.get("filename") for file in files}:
+                    lines = set(next((file.get("testcase_lines", []) for file in files if file.get("filename") == path), []))
+                    targets: list[ast.AST] = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                               and any(node.lineno <= line <= (node.end_lineno or node.lineno) for line in lines)]
+                    used_names = {child.id for node in (targets or [tree]) for child in ast.walk(node) if isinstance(child, ast.Name)}
+                    imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                               and any((alias.asname or alias.name.split(".")[0]) in used_names for alias in node.names)]
+                    for item in imports[:4]:
+                        modules = [item.module or ""] if isinstance(item, ast.ImportFrom) else [alias.name for alias in item.names]
+                        for module in modules[:2]:
+                            if not module or module.split(".")[0] in sys.stdlib_module_names | {"pytest", "django", "requests"}:
+                                continue
+                            level = item.level if isinstance(item, ast.ImportFrom) else 0
+                            parent = PurePosixPath(path).parent if level else PurePosixPath()
+                            for _ in range(max(0, level - 1)):
+                                parent = parent.parent
+                            dependency = str(parent / (module.replace(".", "/") + ".py"))
+                            if safe_path(dependency):
+                                candidates.append(dependency)
         except (requests.RequestException, ValueError, KeyError, UnicodeError, TimeoutError):
             result["notes"].append(f"Source unavailable: {path}")
     return result

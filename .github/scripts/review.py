@@ -43,6 +43,10 @@ class ReviewBudgetExceeded(Exception):
     pass
 
 
+class IncompleteModelResponse(ValueError):
+    pass
+
+
 def request_timeout(deadline: float | None, maximum: float) -> float:
     if deadline is None:
         return maximum
@@ -300,6 +304,7 @@ def call_gemini_review(
 def call_gemini_json(
     api_key: str, user_prompt: str, system_prompt: str, schema: type[ResultModel],
     model: str = DEFAULT_GEMINI_MODEL, deadline: float | None = None,
+    *, usage: dict[str, Any] | None = None, attempts: int = MODEL_ATTEMPTS,
 ) -> ResultModel:
     """Shared bounded Gemini call; schemas decide review vs testcase output."""
     enforce_zero_cost_guard(model, system_prompt + user_prompt)
@@ -310,13 +315,23 @@ def call_gemini_json(
         # Reserve up to 3 seconds for the SDK retry delay including jitter.
         if remaining < 5:
             raise ReviewBudgetExceeded()
-        timeout_ms = min(timeout_ms, int((remaining - 3) / MODEL_ATTEMPTS * 1000))
+        timeout_ms = min(timeout_ms, int((remaining - 3) / attempts * 1000))
+    record: dict[str, Any] = {"model": model, "status": "started", "sdk_attempt_limit": attempts,
+                              "input_chars": len(system_prompt) + len(user_prompt),
+                              "prompt_tokens": None, "output_tokens": None,
+                              "thinking_tokens": None, "total_tokens": None}
+    started = time.monotonic()
+    if usage is not None:
+        usage.setdefault("calls", []).append(record)
+    extra_config: dict[str, Any] = {}
+    if usage is not None and "automatic_continuation" in types.GenerateContentConfig.model_fields:
+        extra_config["automatic_continuation"] = False
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=timeout_ms,
             retry_options=types.HttpRetryOptions(
-                attempts=MODEL_ATTEMPTS,
+                attempts=attempts,
                 initial_delay=1,
                 max_delay=2,
                 http_status_codes=[500, 502, 503, 504],
@@ -333,11 +348,28 @@ def call_gemini_json(
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
                 response_schema=gemini_response_schema(schema),
+                **extra_config,
             ),
         )
+        metadata = response.usage_metadata
+        if metadata is not None:
+            for key, field in (("prompt_tokens", "prompt_token_count"), ("output_tokens", "candidates_token_count"),
+                               ("thinking_tokens", "thoughts_token_count"), ("total_tokens", "total_token_count")):
+                value = getattr(metadata, field, None)
+                if type(value) is int and value >= 0:
+                    record[key] = value
+        record["status"] = "response_received"
+        if usage is not None and response.candidates:
+            finish = response.candidates[0].finish_reason
+            if getattr(finish, "value", finish) in {"CONTINUATION", "MAX_TOKENS"}:
+                record["status"] = "incomplete"
+                raise IncompleteModelResponse(str(finish))
     except (httpx.TimeoutException, Httpx2Timeout) as exc:
+        record["status"] = "timeout"
         raise ModelUnavailable(model, "timeout") from exc
     except errors.APIError as exc:
+        record["status"] = "api_error"
+        record["http_status"] = exc.code
         if is_daily_quota_error(exc):
             raise DailyQuotaExceeded(model) from exc
         reason = {
@@ -350,11 +382,14 @@ def call_gemini_json(
         }.get(exc.code, "api_error")
         raise ModelUnavailable(model, reason, exc.code) from exc
     finally:
+        record["duration_ms"] = round((time.monotonic() - started) * 1000)
         client.close()
 
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
-    return schema.model_validate(data)
+    result = schema.model_validate(data)
+    record["status"] = "validated"
+    return result
 
 
 def gemini_response_schema(schema: type[BaseModel]) -> dict[str, Any]:
