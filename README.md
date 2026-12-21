@@ -39,11 +39,15 @@ Artifact được đọc trong bộ nhớ, không thực thi hoặc giải nén 
 
 ### Theo dõi tiến trình
 
-Mỗi yêu cầu có một comment loading riêng với GIF robot đọc code, liên kết về comment gọi bot. Comment cập nhật khi đọc context, chờ model, chuyển model, hoàn tất hoặc gặp lỗi. Các yêu cầu đồng thời không ghi đè trạng thái của nhau.
+Mỗi yêu cầu có một comment loading riêng với hoạt ảnh Gwen đang chạy, liên kết về comment gọi bot. Comment cập nhật khi đọc context, chờ model, chuyển model, hoàn tất hoặc gặp lỗi. Các yêu cầu đồng thời không ghi đè trạng thái của nhau.
 
-Sau khi GitHub xác nhận đăng review thành công, Gwen xóa comment loading và comment trạng thái model do chính yêu cầu đó tạo. Bot không xóa comment người dùng, thread review hoặc comment của yêu cầu khác. Nếu lỗi hoặc hết thời gian, comment lý do được giữ lại và bỏ GIF. Lỗi cập nhật/xóa comment không làm hỏng review.
+Sau khi GitHub xác nhận đăng review thành công, Gwen xóa comment loading và comment trạng thái model do chính yêu cầu đó tạo. Bot không xóa comment người dùng, thread review hoặc comment của yêu cầu khác. Nếu lỗi hoặc hết thời gian, comment lý do được giữ lại và bỏ hoạt ảnh. Lỗi cập nhật/xóa comment không làm hỏng review.
 
-GIF nằm trong `assets/huy-reviewer-loading.gif`; tạo lại bằng `scripts/generate_loading_gif.py` với Pillow. Ảnh được tải từ nhánh `main`, text vẫn đọc được khi ảnh không hiển thị. Đây là minh họa, không phải heartbeat; nếu quá 5 phút chưa cập nhật, kiểm tra PR và log trước khi gọi lại.
+Hoạt ảnh nằm trong `assets/gwen-loading.png` (APNG trong suốt), được làm mượt từ GIF nguồn `assets/source/03-run-left.gif`. Giữ nguyên 8 khung hình, thời lượng từng khung và vòng lặp; ảnh được nội suy Lanczos lên 384 × 416 rồi làm mượt nhẹ với alpha nhân trước để tránh viền tối. Bot hiển thị ở 192 × 208; APNG giữ được viền bán trong suốt trên cả nền sáng và tối, không bị giới hạn alpha nhị phân của GIF.
+
+Trước khi làm mượt, script nối khe đứt một pixel bằng phép đóng hình thái 3 × 3, lấy màu lân cận để vá khe và loại chấm rời tối đa 6 pixel. GIF nguồn được giữ nguyên để có thể điều chỉnh lại mức sửa.
+
+Tạo lại bằng `python scripts/generate_loading_animation.py` sau khi cài Pillow (`python -m pip install Pillow`); server không cần Pillow. Ảnh được tải từ nhánh `main` sau khi merge; text vẫn đọc được khi ảnh không hiển thị. Đây là minh họa, không phải heartbeat; nếu quá 5 phút chưa cập nhật, kiểm tra PR và log trước khi gọi lại.
 
 ### Chuyển model khi hết quota hoặc quá tải
 
@@ -126,6 +130,6 @@ github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và g�
 .github/scripts/review.py       Gemini, fallback, tạo review và suggestions
 .github/scripts/review_context.py   Context PR và Actions artifacts
 .github/scripts/review_progress.py  Comment tiến trình và cleanup
-assets/                         GIF loading
+assets/                         APNG loading và GIF nguồn
 tests/                          Kiểm thử webhook và luồng review
 ```

@@ -7,8 +7,8 @@ import requests
 
 logger = logging.getLogger(__name__)
 ANIMATION_URL = (
-    "https://raw.githubusercontent.com/tranvanhuy13/gemini-pr-reviewer/"
-    "main/assets/huy-reviewer-loading.gif"
+    "https://raw.githubusercontent.com/tranvanhuy13/gwen-reviewer/"
+    "main/assets/gwen-loading.png"
 )
 
 
@@ -29,7 +29,8 @@ class ReviewProgress:
             body += (f"[Yêu cầu review](https://github.com/{self.repo}/pull/{self.pr_number}"
                      f"#issuecomment-{self.request_comment_id})\n\n")
         if loading:
-            body += f"![Robot đang đọc code, các hạt sáng quay quanh]({ANIMATION_URL})\n\n"
+            body += (f'<img src="{ANIMATION_URL}" alt="Gwen đang chạy, chờ kết quả review" '
+                     'width="192" height="208">\n\n')
             body += "**Đang tải… đang chờ Gemini phản hồi.**\n\n"
         body += message
         if loading:
