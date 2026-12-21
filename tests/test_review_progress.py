@@ -48,7 +48,7 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertIn("đã dừng", terminal)
 
     def test_every_terminal_status_removes_loading(self):
-        for status in ["skipped", "unavailable", "daily_quota_exhausted"]:
+        for status in ["skipped", "unavailable", "daily_quota_exhausted", "budget_exhausted"]:
             with self.subTest(status=status), self.progress() as progress:
                 progress.finish({"status": status})
             self.assertNotIn(ANIMATION_URL, self.update.call_args.kwargs["json"]["body"])

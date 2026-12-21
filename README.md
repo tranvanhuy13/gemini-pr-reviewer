@@ -50,8 +50,8 @@ file đính kèm từ URL trong description; không tự truy cập URL ngoài G
 ## Ưu tiên model và phản hồi tình trạng
 
 Mỗi yêu cầu bắt đầu lại từ model cấu hình trong `GEMINI_MODEL` (đặt là
-`gemini-4-hydrogen`). Khi API xác nhận hết quota **ngày** qua `QuotaFailure`
-với `quotaId` chứa `PerDay`, bot lần lượt chuyển xuống:
+`gemini-4-hydrogen`). Bot lần lượt chuyển xuống khi API xác nhận hết quota
+**ngày** qua `QuotaFailure` hoặc khi model tiếp tục trả 503/504 sau retry ngắn:
 
 `gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash-lite → gemini-3.1-flash-lite`.
 
@@ -59,10 +59,21 @@ Bot không ghi nhớ model fallback giữa các yêu cầu. Khi quota của mode
 nhất hồi lại, yêu cầu review kế tiếp dùng lại model đó ngay. Không có polling
 để kiểm tra quota khi không có yêu cầu review, cũng không tự chạy lại job cũ.
 
-Lỗi 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày.
-Model quá tải (503), timeout (504), thiếu quyền hoặc lỗi xác thực sẽ được báo
-bằng comment trên PR có liên kết tới comment yêu cầu; bot dừng thay vì đổi
-model. Nếu hết quota ngày của mọi model, bot báo rõ và không đăng review giả.
+Mỗi model có tối đa 2 lần thử (1 request ban đầu + 1 retry), timeout tối đa
+15 giây/lần, thời gian chờ retry 1–2 giây. Sau lỗi 503/504 hoặc read timeout,
+bot cập nhật comment loading và đăng lý do chuyển sang model kế tiếp.
+Lỗi 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày;
+lỗi xác thực/quyền truy cập hoặc lỗi khác không kích hoạt fallback.
+Nếu mọi model đều lỗi, bot dừng và báo đúng tình trạng; không gọi nhầm là
+“hết quota ngày” khi có model đang quá tải.
+
+Các bước đọc PR, lấy artifact, gọi model và chuyển model dùng chung ngân sách
+xử lý 210 giây, tính từ lúc bắt đầu yêu cầu. Timeout của HTTP/Gemini giảm theo
+thời gian còn lại; không khởi tạo lần gọi model khi còn dưới 5 giây.
+Khi hết ngân sách, bot dừng fallback và đổi comment loading sang hết thời gian.
+Phần thời gian còn lại trước giới hạn Vercel 300 giây dành cho báo trạng thái
+và chi phí xác thực/khởi động. Đây là deadline kiểm tra giữa các bước và timeout
+I/O, không phải cơ chế hủy cứng request đang truyền dữ liệu.
 Review thành công ghi model thực sự đã dùng. Danh sách model là allowlist
 của ứng dụng; quota và chi phí thực tế phụ thuộc cấu hình tài khoản Google.
 
@@ -105,9 +116,8 @@ Production domain phải truy cập được từ GitHub, không yêu cầu đă
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có
 hàng đợi bền vững hoặc tự chạy lại toàn bộ job. Lệnh gọi Gemini có timeout
-60 giây mỗi lần và tối đa 3 lần thử cho lỗi HTTP 500/502/503/504, với thời gian
-chờ tăng dần; HTTP 429 không retry cùng model, chỉ fallback khi xác nhận hết
-quota ngày như trên. Giới hạn function là 300 giây; tác vụ có thể
+tối đa 15 giây/lần và tối đa 2 lần thử; fallback khi hết quota ngày hoặc lỗi
+503/504/timeout như trên. HTTP 429 không retry cùng model. Giới hạn function là 300 giây; tác vụ có thể
 bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
 kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
 

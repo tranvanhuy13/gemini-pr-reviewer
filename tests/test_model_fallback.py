@@ -78,8 +78,8 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(call.call_count, len(review.MODEL_PRIORITY))
         self.mocks["post_review"].assert_not_called()
 
-    def test_unavailable_model_replies_without_switching(self):
-        for reason, code in [("overloaded", 503), ("timeout", 504), ("rate_limited", 429)]:
+    def test_auth_and_unknown_quota_errors_do_not_switch(self):
+        for reason, code in [("authentication_error", 401), ("access_denied", 403), ("rate_limited", 429)]:
             with self.subTest(reason=reason), patch.object(
                 review, "call_gemini_review",
                 side_effect=review.ModelUnavailable("gemini-4-hydrogen", reason, code),
@@ -88,6 +88,63 @@ class ModelFallbackTests(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
                 call.assert_called_once()
                 self.assertIn(str(code), self.mocks["post_status_comment"].call_args.args[3])
+        self.mocks["post_review"].assert_not_called()
+
+    def test_503_and_504_switch_down_and_report_reason(self):
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503),
+            review.ModelUnavailable("gemini-3.8-flash", "timeout", 504),
+            review.ReviewResult(summary="OK"),
+        ]) as call:
+            result = self.run_review()
+        self.assertEqual(result["model"], "gemini-3.6-flash")
+        self.assertEqual([item.kwargs["model"] for item in call.call_args_list], list(review.MODEL_PRIORITY[:3]))
+        messages = [item.args[3] for item in self.mocks["post_status_comment"].call_args_list]
+        self.assertIn("503", messages[0])
+        self.assertIn("gemini-3.8-flash", messages[0])
+        self.assertIn("504", messages[1])
+
+    def test_all_overloaded_models_stop_without_posting_review(self):
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.ModelUnavailable(model, "overloaded", 503) for model in review.MODEL_PRIORITY
+        ]) as call:
+            result = self.run_review()
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(call.call_count, len(review.MODEL_PRIORITY))
+        self.mocks["post_review"].assert_not_called()
+
+    def test_request_after_overload_starts_at_strongest_model(self):
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503),
+            review.ReviewResult(summary="Fallback"),
+            review.ReviewResult(summary="Hydrogen recovered"),
+        ]) as call:
+            self.run_review()
+            result = self.run_review()
+        self.assertEqual(result["model"], "gemini-4-hydrogen")
+        self.assertEqual([item.kwargs["model"] for item in call.call_args_list], [
+            "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-hydrogen",
+        ])
+
+    def test_mixed_failures_are_not_reported_as_all_daily_quota(self):
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503),
+            *[review.DailyQuotaExceeded() for _ in review.MODEL_PRIORITY[1:]],
+        ]):
+            result = self.run_review()
+        self.assertEqual(result["status"], "unavailable")
+        self.assertNotIn("Tất cả model trong chuỗi fallback đã hết quota", self.mocks["post_status_comment"].call_args.args[3])
+
+    def test_budget_exhaustion_stops_before_next_model(self):
+        with patch.object(review.time, "monotonic", return_value=100) as clock:
+            def overloaded(**kwargs):
+                clock.return_value = 311
+                raise review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503)
+            with patch.object(review, "call_gemini_review", side_effect=overloaded) as call:
+                result = self.run_review()
+        self.assertEqual(result["status"], "budget_exhausted")
+        call.assert_called_once()
+        self.progress.finish.assert_called_once_with(result)
         self.mocks["post_review"].assert_not_called()
 
     def test_lower_starting_model_never_moves_up(self):

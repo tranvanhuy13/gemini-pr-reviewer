@@ -11,7 +11,7 @@ import review
 
 
 class GeminiRetryTests(unittest.TestCase):
-    def run_with_statuses(self, statuses, daily_quota=False):
+    def run_with_statuses(self, statuses, daily_quota=False, deadline=None):
         calls = []
         self.calls = calls
         original_client = genai.Client
@@ -19,6 +19,8 @@ class GeminiRetryTests(unittest.TestCase):
         def respond(request):
             calls.append(request)
             status = statuses[len(calls) - 1]
+            if isinstance(status, Exception):
+                raise status
             if status != 200:
                 error = {
                     "code": status, "message": "Temporary test error",
@@ -38,6 +40,7 @@ class GeminiRetryTests(unittest.TestCase):
 
         def make_client(**kwargs):
             options = kwargs["http_options"]
+            self.timeout_ms = options.timeout
             # Keep the production retry policy, but avoid sleeping in tests.
             options.retry_options.initial_delay = 0
             options.retry_options.max_delay = 0
@@ -47,13 +50,13 @@ class GeminiRetryTests(unittest.TestCase):
 
         with patch.object(review.genai, "Client", side_effect=make_client):
             result = review.call_gemini_review(
-                "test-key", "Test PR", "", "+ changed line", "gemini-4-hydrogen"
+                "test-key", "Test PR", "", "+ changed line", "gemini-4-hydrogen", deadline=deadline,
             )
         return result, len(calls)
 
     def test_transient_503_retries_and_recovers(self):
-        result, count = self.run_with_statuses([503, 503, 200])
-        self.assertEqual(count, 3)
+        result, count = self.run_with_statuses([503, 200])
+        self.assertEqual(count, 2)
         self.assertEqual(result.summary, "Reviewed")
 
     def test_429_stops_without_retry(self):
@@ -62,16 +65,34 @@ class GeminiRetryTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "rate_limited")
         self.assertEqual(len(self.calls), 1)
 
-    def test_persistent_503_stops_after_three_attempts(self):
+    def test_persistent_503_stops_after_two_attempts(self):
         with self.assertRaises(review.ModelUnavailable) as caught:
-            self.run_with_statuses([503, 503, 503])
+            self.run_with_statuses([503, 503])
         self.assertEqual(caught.exception.reason, "overloaded")
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), 2)
 
     def test_daily_quota_429_is_classified_without_retry(self):
         with self.assertRaises(review.DailyQuotaExceeded):
             self.run_with_statuses([429], daily_quota=True)
         self.assertEqual(len(self.calls), 1)
+
+    def test_network_read_timeout_is_classified_for_fallback(self):
+        with self.assertRaises(review.ModelUnavailable) as caught:
+            self.run_with_statuses([httpx.ReadTimeout("test"), httpx.ReadTimeout("test")])
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertIsNone(caught.exception.http_status)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_remaining_budget_reduces_model_timeout(self):
+        with patch.object(review.time, "monotonic", return_value=100):
+            self.run_with_statuses([200], deadline=106)
+        self.assertEqual(self.timeout_ms, 1500)
+
+    def test_insufficient_budget_does_not_call_model(self):
+        with patch.object(review.time, "monotonic", return_value=100), patch.object(review.genai, "Client") as client:
+            with self.assertRaises(review.ReviewBudgetExceeded):
+                review.call_gemini_review("key", "title", "", "+ line", deadline=104)
+        client.assert_not_called()
 
 
 if __name__ == "__main__":

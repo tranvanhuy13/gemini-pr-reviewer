@@ -2,8 +2,10 @@ import json
 import os
 import re
 import sys
+import time
 from typing import Literal
 
+import httpx
 import requests
 from google import genai
 from google.genai import errors, types
@@ -11,6 +13,11 @@ from pydantic import BaseModel, Field
 
 from review_context import get_artifact_context
 from review_progress import ReviewProgress
+
+try:
+    from httpx2 import TimeoutException as Httpx2Timeout
+except ImportError:
+    Httpx2Timeout = httpx.TimeoutException
 
 MODEL_PRIORITY = (
     "gemini-4-hydrogen",
@@ -25,6 +32,22 @@ DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 MAX_DIFF_CHARS = 120_000
 MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
+REVIEW_BUDGET_SECONDS = 210
+MODEL_ATTEMPTS = 2
+MODEL_TIMEOUT_MS = 15_000
+
+
+class ReviewBudgetExceeded(Exception):
+    pass
+
+
+def request_timeout(deadline: float | None, maximum: float) -> float:
+    if deadline is None:
+        return maximum
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReviewBudgetExceeded()
+    return min(maximum, remaining)
 
 
 class DailyQuotaExceeded(Exception):
@@ -142,19 +165,20 @@ def github_headers(token: str) -> dict[str, str]:
     }
 
 
-def get_pr_info(repo: str, pr_number: int | str, headers: dict[str, str]) -> dict:
+def get_pr_info(repo: str, pr_number: int | str, headers: dict[str, str], deadline=None) -> dict:
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
-    resp = requests.get(url, headers=headers, timeout=30)
+    resp = requests.get(url, headers=headers, timeout=request_timeout(deadline, 30))
     resp.raise_for_status()
     return resp.json()
 
 
-def get_pr_files(repo: str, pr_number: int | str, headers: dict[str, str]) -> list[dict]:
+def get_pr_files(repo: str, pr_number: int | str, headers: dict[str, str], deadline=None) -> list[dict]:
     files: list[dict] = []
     page = 1
     while True:
         url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/files"
-        resp = requests.get(url, headers=headers, params={"per_page": 100, "page": page}, timeout=30)
+        resp = requests.get(url, headers=headers, params={"per_page": 100, "page": page},
+                            timeout=request_timeout(deadline, 30))
         resp.raise_for_status()
         batch = resp.json()
         if not batch:
@@ -265,18 +289,26 @@ def call_gemini_review(
     diff_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
     artifact_context: dict | None = None,
+    deadline: float | None = None,
 ) -> ReviewResult:
     user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
     enforce_zero_cost_guard(model, SYSTEM_PROMPT + user_prompt)
 
+    timeout_ms = MODEL_TIMEOUT_MS
+    if deadline is not None:
+        remaining = request_timeout(deadline, REVIEW_BUDGET_SECONDS)
+        # Reserve up to 3 seconds for the SDK retry delay including jitter.
+        if remaining < 5:
+            raise ReviewBudgetExceeded()
+        timeout_ms = min(timeout_ms, int((remaining - 3) / MODEL_ATTEMPTS * 1000))
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
-            timeout=60_000,
+            timeout=timeout_ms,
             retry_options=types.HttpRetryOptions(
-                attempts=3,
-                initial_delay=2,
-                max_delay=8,
+                attempts=MODEL_ATTEMPTS,
+                initial_delay=1,
+                max_delay=2,
                 http_status_codes=[500, 502, 503, 504],
             ),
         ),
@@ -293,6 +325,8 @@ def call_gemini_review(
                 response_schema=ReviewResult,
             ),
         )
+    except (httpx.TimeoutException, Httpx2Timeout) as exc:
+        raise ModelUnavailable(model, "timeout") from exc
     except errors.APIError as exc:
         if is_daily_quota_error(exc):
             raise DailyQuotaExceeded(model) from exc
@@ -344,6 +378,7 @@ def post_review(
     headers: dict[str, str],
     review: ReviewResult,
     valid_hunks_by_file: dict[str, list[set[int]]],
+    deadline=None,
 ) -> dict:
     inline_comments: list[dict] = []
     fallback_comments: list[str] = []
@@ -386,7 +421,7 @@ def post_review(
         "comments": inline_comments,
     }
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=30)
+    resp = requests.post(url, headers=headers, json=payload, timeout=request_timeout(deadline, 30))
 
     if resp.status_code == 422 and inline_comments:
         print(f"[WARN] GitHub API trả 422 khi đăng inline comment: {resp.text}. Chuyển sang fallback summary.")
@@ -400,7 +435,7 @@ def post_review(
             ),
             "event": event,
         }
-        resp = requests.post(url, headers=headers, json=fallback_payload, timeout=30)
+        resp = requests.post(url, headers=headers, json=fallback_payload, timeout=request_timeout(deadline, 30))
 
     resp.raise_for_status()
     print(f"[OK] Đã đăng review ({event}) với {len(inline_comments)} inline comment(s) cho {repo}#{pr_number}.")
@@ -413,6 +448,7 @@ def post_status_comment(
     headers: dict[str, str],
     message: str,
     request_comment_id: int | None = None,
+    deadline=None,
 ) -> None:
     body = "### 🤖 huy reviewer — trạng thái model\n\n"
     if request_comment_id:
@@ -422,7 +458,7 @@ def post_status_comment(
         )
     resp = requests.post(
         f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments",
-        headers=headers, json={"body": body + message}, timeout=15,
+        headers=headers, json={"body": body + message}, timeout=request_timeout(deadline, 15),
     )
     resp.raise_for_status()
 
@@ -436,21 +472,25 @@ def run_pr_review(
     request_comment_id: int | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
+    deadline = time.monotonic() + REVIEW_BUDGET_SECONDS
     with ReviewProgress(repo, pr_number, github_headers(github_token), model, request_comment_id) as progress:
-        result = _run_pr_review(
-            repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress,
-        )
+        try:
+            result = _run_pr_review(
+                repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
+            )
+        except ReviewBudgetExceeded:
+            result = {"status": "budget_exhausted"}
         progress.finish(result)
         return result
 
 
 def _run_pr_review(
-    repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress,
+    repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
 ) -> dict:
     headers = github_headers(github_token)
-    pr_info = get_pr_info(repo, pr_number, headers)
+    pr_info = get_pr_info(repo, pr_number, headers, deadline=deadline)
     commit_sha = pr_info["head"]["sha"]
-    files = get_pr_files(repo, pr_number, headers)
+    files = get_pr_files(repo, pr_number, headers, deadline=deadline)
 
     diff_text, valid_hunks_by_file = build_diff_payload(files)
     if not diff_text.strip():
@@ -461,7 +501,9 @@ def _run_pr_review(
     progress.phase("Đang đọc description và artifact của PR trước khi gửi context cho Gemini.")
     artifact_context = get_artifact_context(repo, pr_info, headers)
     candidates = MODEL_PRIORITY[MODEL_PRIORITY.index(model):]
+    last_unavailable = None
     for index, candidate in enumerate(candidates):
+        request_timeout(deadline, REVIEW_BUDGET_SECONDS)
         progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code…")
         try:
             review = call_gemini_review(
@@ -471,6 +513,7 @@ def _run_pr_review(
                 diff_text=diff_text,
                 model=candidate,
                 artifact_context=artifact_context,
+                deadline=deadline,
             )
         except DailyQuotaExceeded:
             if index + 1 < len(candidates):
@@ -479,13 +522,20 @@ def _run_pr_review(
                     f"Đang chuyển xuống `{candidates[index + 1]}`."
                 )
             else:
-                message = (
-                    "Tất cả model trong chuỗi fallback đã hết quota ngày. "
-                    "Chưa có review được đăng. Hãy thử lại sau khi quota được đặt lại."
-                )
-            post_status_comment(repo, pr_number, headers, message, request_comment_id)
+                if last_unavailable is None:
+                    message = (
+                        "Tất cả model trong chuỗi fallback đã hết quota ngày. "
+                        "Chưa có review được đăng. Hãy thử lại sau khi quota được đặt lại."
+                    )
+                else:
+                    message = (
+                        "Không có model khả dụng: các model đã thử đang quá tải, timeout "
+                        "hoặc hết quota ngày. Chưa có review được đăng."
+                    )
+            post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
             continue
         except ModelUnavailable as exc:
+            last_unavailable = exc
             descriptions = {
                 "overloaded": "đang quá tải",
                 "timeout": "không phản hồi kịp thời",
@@ -495,12 +545,19 @@ def _run_pr_review(
                 "access_denied": "chưa được cấp quyền truy cập",
                 "api_error": "gặp lỗi API",
             }
-            message = (
-                f"`{candidate}` {descriptions[exc.reason]} (HTTP {exc.http_status}). "
-                "Chưa có review được đăng. Chỉ đổi model khi API xác nhận hết quota ngày. "
+            detail = f"HTTP {exc.http_status}" if exc.http_status is not None else "timeout cục bộ"
+            message = f"`{candidate}` {descriptions[exc.reason]} ({detail}). "
+            if (exc.http_status in (503, 504) or exc.reason == "timeout") and index + 1 < len(candidates):
+                message += (f"Sau tối đa {MODEL_ATTEMPTS} lần thử, đang chuyển xuống "
+                            f"`{candidates[index + 1]}` để tiếp tục review.")
+                progress.phase(message)
+                post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
+                continue
+            message += (
+                "Chưa có review được đăng. Đã dừng ở model cuối hoặc lỗi không cho phép fallback. "
                 "Bạn có thể thử lại bằng `@huy-reviewer review`."
             )
-            post_status_comment(repo, pr_number, headers, message, request_comment_id)
+            post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
             return {"status": "unavailable", "model": candidate, "reason": exc.reason}
 
         report_count = len(artifact_context["reports"])
@@ -508,8 +565,10 @@ def _run_pr_review(
         if artifact_context["notes"]:
             context_note += " Một số artifact không có/không đọc được; xem giới hạn context trong review."
         review.summary = f"Model: `{candidate}`\n\n{context_note}\n\n{review.summary}"
-        result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file)
+        result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, deadline=deadline)
         return {"status": "reviewed", "model": candidate, **result}
+    if last_unavailable is not None:
+        return {"status": "unavailable", "model": last_unavailable.model, "reason": last_unavailable.reason}
     return {"status": "daily_quota_exhausted", "models": list(candidates)}
 
 
