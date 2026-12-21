@@ -3,6 +3,24 @@
 Bot review PR bằng Gemini. Lệnh gọi: **`@huy-reviewer review`**.
 Lệnh cũ `@gemini-bot review` vẫn được hỗ trợ.
 
+## Trạng thái loading trên PR
+
+Ngay khi bắt đầu xử lý, bot tạo một comment có GIF robot đọc code và dòng
+**“Đang tải… đang chờ Gemini phản hồi.”** Comment liên kết tới yêu cầu review
+ban đầu và được cập nhật khi đọc context, chờ từng model, hoàn tất, hết quota
+hoặc gặp lỗi. Mỗi yêu cầu sở hữu comment riêng; các tác vụ đồng thời không
+ghi đè trạng thái của nhau. Không tạo comment mới cho từng khung hình.
+
+GIF nằm trong `assets/huy-reviewer-loading.gif`, được hiển thị từ nhánh `main`
+của repo bot sau merge. Text vẫn đọc được nếu ảnh bị chặn hoặc chưa tải xong.
+Nguồn tạo GIF là `scripts/generate_loading_gif.py` (chạy bằng Python có Pillow;
+không cần Pillow trên server). Đây là hiệu ứng minh họa, không phải heartbeat.
+
+Comment kết thúc bỏ GIF và thay bằng kết quả/lý do dừng. Lỗi tạo/cập nhật
+comment không chặn review. Nếu function bị tắt đột ngột hoặc GitHub API không
+cho cập nhật, comment có thể giữ trạng thái cũ; cần kiểm tra nếu quá 5 phút.
+Không có polling hay job nền riêng để cập nhật comment sau khi instance dừng.
+
 ## Context: description và PR artifacts
 
 Bot luôn đọc title/description của PR để đối chiếu mục tiêu, yêu cầu và tiêu chí

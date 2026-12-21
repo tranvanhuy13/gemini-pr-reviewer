@@ -10,6 +10,7 @@ from google.genai import errors, types
 from pydantic import BaseModel, Field
 
 from review_context import get_artifact_context
+from review_progress import ReviewProgress
 
 MODEL_PRIORITY = (
     "gemini-4-hydrogen",
@@ -435,6 +436,17 @@ def run_pr_review(
     request_comment_id: int | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
+    with ReviewProgress(repo, pr_number, github_headers(github_token), model, request_comment_id) as progress:
+        result = _run_pr_review(
+            repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress,
+        )
+        progress.finish(result)
+        return result
+
+
+def _run_pr_review(
+    repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress,
+) -> dict:
     headers = github_headers(github_token)
     pr_info = get_pr_info(repo, pr_number, headers)
     commit_sha = pr_info["head"]["sha"]
@@ -446,9 +458,11 @@ def run_pr_review(
         return {"status": "skipped", "reason": "empty_diff"}
 
     enforce_zero_cost_guard(model, diff_text)
+    progress.phase("Đang đọc description và artifact của PR trước khi gửi context cho Gemini.")
     artifact_context = get_artifact_context(repo, pr_info, headers)
     candidates = MODEL_PRIORITY[MODEL_PRIORITY.index(model):]
     for index, candidate in enumerate(candidates):
+        progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code…")
         try:
             review = call_gemini_review(
                 api_key=gemini_api_key,
