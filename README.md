@@ -210,3 +210,9 @@ scripts/run_ci_checks.py         Chạy checks và xuất JSON/log cho Gwen
 assets/                         APNG loading và GIF nguồn
 tests/                          Kiểm thử webhook và luồng review
 ```
+
+### Kiểm tra yêu cầu và trường hợp biên khi review
+
+Review dùng `temperature=0` để giảm biến động giữa các lần gọi. Prompt yêu cầu đối chiếu từng tiêu chí trong PR description với diff, kiểm tra dưới/bằng/trên ngưỡng, dữ liệu rỗng, giá trị 0 và độ chính xác số học khi phù hợp. Bot tiếp tục rà soát sau lỗi đầu tiên và báo riêng các lỗi độc lập có bằng chứng, không ép số lượng nhận xét. Luồng sinh testcase giữ `temperature=0.2`.
+
+Đây vẫn là một lượt review; thay đổi không bảo đảm kết quả giống hệt hoặc phát hiện đủ lỗi. Đánh giá chất lượng bằng các PR có lỗi đã biết qua nhiều lần chạy, đối chiếu lỗi tìm đúng, bỏ sót và báo nhầm. Test tự động vẫn là bằng chứng xác nhận hành vi.

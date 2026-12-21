@@ -71,6 +71,23 @@ class GeminiRetryTests(unittest.TestCase):
                 )
         return result, len(calls)
 
+    def test_review_sends_zero_temperature_and_boundary_checklist(self):
+        self.run_with_statuses([200])
+        wire = json.loads(self.calls[0].content)
+        self.assertEqual(wire["generationConfig"]["temperature"], 0)
+        instruction = wire["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("từng yêu cầu/tiêu chí nghiệm thu", instruction)
+        self.assertIn("ngay dưới, bằng và ngay trên ngưỡng", instruction)
+        self.assertIn("sau khi tìm thấy lỗi đầu tiên", instruction)
+        self.assertIn("không ép đủ số lỗi", instruction)
+
+    def test_testcase_keeps_existing_temperature(self):
+        self.run_with_statuses(
+            [200], schema=testcase.TestcaseResult, payload={"tests": [], "limitations": []},
+        )
+        wire = json.loads(self.calls[0].content)
+        self.assertEqual(wire["generationConfig"]["temperature"], 0.2)
+
     def test_testcase_schema_survives_real_sdk_serialization(self):
         # Keep the actual SDK/schema conversion: mocking call_gemini_json hid the production failure.
         result, count = self.run_with_statuses(
