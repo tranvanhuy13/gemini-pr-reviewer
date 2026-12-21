@@ -42,7 +42,8 @@ Không sinh test nhằm phá hoặc tìm điểm yếu của cơ chế hay nền
 class TestProposal(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(max_length=512)
-    line: int = Field(gt=0)
+    # Gemini's Schema supports minimum, but rejects exclusiveMinimum from gt=0.
+    line: int = Field(ge=1)
     explanation: str = Field(max_length=1500)
     expected: str = Field(max_length=1500)
     contract_source: str = Field(max_length=512)

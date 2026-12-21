@@ -70,6 +70,11 @@ class ProposalTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 proposal(**{key: "passed"})
 
+    def test_line_must_still_be_positive(self):
+        for line in (0, -1):
+            with self.assertRaises(ValidationError):
+                proposal(line=line)
+
     def test_file_contract_must_be_exact_excerpt(self):
         item = proposal(contract_source="pagination.py", contract_excerpt="def paginate(size):")
         self.assertEqual(len(self.validate([item]).tests), 1)
@@ -85,6 +90,18 @@ class ProposalTests(unittest.TestCase):
 
 
 class TestcaseIntegrationTests(unittest.TestCase):
+    def test_testcase_failure_comment_has_no_review_label(self):
+        with patch.dict(app.github_app.os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            app.github_app, "_get_installation_token", return_value="token"
+        ), patch.object(app.github_app, "run_pr_testcase", side_effect=RuntimeError("test failure")), patch(
+            "review.requests.post"
+        ) as post:
+            app.github_app._handle_testcase_job("owner/repo", 1, 10, 456)
+        body = post.call_args.kwargs["json"]["body"]
+        self.assertIn("trạng thái testcase", body)
+        self.assertIn("yêu cầu testcase", body)
+        self.assertNotIn("review", body)
+
     def test_background_handler_uses_installation_credentials_and_testcase_runner(self):
         with patch.dict(app.github_app.os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
             app.github_app, "_get_installation_token", return_value="token"

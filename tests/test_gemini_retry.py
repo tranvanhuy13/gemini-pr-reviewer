@@ -8,10 +8,11 @@ from google.genai import errors
 
 import app
 import review
+import testcase
 
 
 class GeminiRetryTests(unittest.TestCase):
-    def run_with_statuses(self, statuses, daily_quota=False, deadline=None):
+    def run_with_statuses(self, statuses, daily_quota=False, deadline=None, schema=None, payload=None):
         calls = []
         self.calls = calls
         original_client = genai.Client
@@ -32,7 +33,7 @@ class GeminiRetryTests(unittest.TestCase):
                         "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}],
                     }]
                 return httpx.Response(status, json={"error": error})
-            result = json.dumps({"summary": "Reviewed", "comments": []})
+            result = json.dumps(payload if payload is not None else {"summary": "Reviewed", "comments": []})
             return httpx.Response(200, json={"candidates": [{
                 "content": {"role": "model", "parts": [{"text": result}]},
                 "finishReason": "STOP",
@@ -49,10 +50,27 @@ class GeminiRetryTests(unittest.TestCase):
             return original_client(**kwargs)
 
         with patch.object(review.genai, "Client", side_effect=make_client):
-            result = review.call_gemini_review(
-                "test-key", "Test PR", "", "+ changed line", "gemini-4-hydrogen", deadline=deadline,
-            )
+            if schema is not None:
+                result = review.call_gemini_json(
+                    "test-key", "Test PR", testcase.SYSTEM_PROMPT, schema, deadline=deadline,
+                )
+            else:
+                result = review.call_gemini_review(
+                    "test-key", "Test PR", "", "+ changed line", "gemini-4-hydrogen", deadline=deadline,
+                )
         return result, len(calls)
+
+    def test_testcase_schema_survives_real_sdk_serialization(self):
+        # Keep the actual SDK/schema conversion: mocking call_gemini_json hid the production failure.
+        result, count = self.run_with_statuses(
+            [200], schema=testcase.TestcaseResult, payload={"tests": [], "limitations": []},
+        )
+        self.assertIsInstance(result, testcase.TestcaseResult)
+        self.assertEqual(count, 1)
+        wire = json.loads(self.calls[0].content)
+        line = wire["generationConfig"]["responseSchema"]["properties"]["tests"]["items"]["properties"]["line"]
+        self.assertEqual(line["minimum"], 1)
+        self.assertNotIn("exclusiveMinimum", line)
 
     def test_transient_503_retries_and_recovers(self):
         result, count = self.run_with_statuses([503, 200])

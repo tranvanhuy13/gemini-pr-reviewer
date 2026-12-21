@@ -23,6 +23,13 @@ REVIEW_COMMAND = re.compile(
 TESTCASE_COMMAND = re.compile(
     r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:testcase|test|tc)(?![\w-])", re.IGNORECASE,
 )
+BOT_MENTION = re.compile(r"(?<![\w@-])@(?:gwen|gw)(?![\w-])", re.IGNORECASE)
+INVALID_COMMAND_HELP = (
+    "Không tìm thấy lệnh hợp lệ. Hãy dùng một trong các lệnh sau trên cùng dòng:\n\n"
+    "- Review code: `@gw review` hoặc `@gw rv`.\n"
+    "- Sinh testcase: `@gw testcase`, `@gw tc` hoặc `@gw test`.\n\n"
+    "Có thể thay `@gw` bằng `@gwen`; không phân biệt chữ hoa/thường."
+)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
 ALLOWED_USERS = {
     u.strip().lower()
@@ -142,9 +149,20 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
                     repo, pr_number, github_headers(token),
                     "Không thể hoàn tất testcase. Chưa xác nhận có kết quả mới; "
                     "hãy kiểm tra PR trước khi gọi lại bằng `@gwen tc`.", request_comment_id,
+                    task="testcase",
                 )
             except Exception:
                 logger.exception("Không thể đăng trạng thái testcase")
+
+
+def _handle_invalid_command_job(repo, pr_number, installation_id, request_comment_id=None):
+    """Reply only to an authorized user's explicit bot mention; no Gemini call."""
+    try:
+        token = _get_installation_token(installation_id)
+        post_status_comment(repo, pr_number, github_headers(token), INVALID_COMMAND_HELP,
+                            request_comment_id, task="command")
+    except Exception:
+        logger.exception("Không thể đăng hướng dẫn lệnh cho %s#%s", repo, pr_number)
 
 
 @app.post("/webhook", status_code=202)
@@ -179,7 +197,7 @@ async def webhook(
     comment_body = (data.get("comment") or {}).get("body") or ""
     review_match = REVIEW_COMMAND.search(comment_body)
     testcase_match = TESTCASE_COMMAND.search(comment_body)
-    if not review_match and not testcase_match:
+    if not review_match and not testcase_match and not BOT_MENTION.search(comment_body):
         return {"status": "ignored", "reason": "no_trigger"}
 
     repo = (data.get("repository") or {}).get("full_name")
@@ -191,6 +209,11 @@ async def webhook(
 
     comment_id = (data.get("comment") or {}).get("id")
     comment_id = comment_id if isinstance(comment_id, int) else None
+    if not review_match and not testcase_match:
+        background_tasks.add_task(
+            _handle_invalid_command_job, repo, int(pr_number), int(installation_id), comment_id,
+        )
+        return {"status": "queued", "reason": "invalid_command", "repo": repo, "pr_number": str(pr_number)}
     background_tasks.add_task(
         # One job per comment: the first recognized command selects the mode.
         (_handle_testcase_job if testcase_match and (

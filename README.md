@@ -23,6 +23,8 @@ Comment lệnh review hoặc sinh testcase trên PR:
 
 Bot chỉ xử lý comment **mới tạo** trên PR từ người dùng trong `ALLOWED_USERS`. Chỉnh sửa comment cũ không kích hoạt lại review. Comment từ tài khoản bot bị bỏ qua. Hai lệnh cũ đã được loại bỏ; biến `TRIGGER_KEYWORD` không còn được sử dụng.
 
+Nếu comment có mention hợp lệ `@gw` hoặc `@gwen` nhưng không có lệnh được hỗ trợ (ví dụ `@gw tcc`, `@gwen` hoặc đặt lệnh ở dòng kế tiếp), bot trả **“Không tìm thấy lệnh hợp lệ”** kèm danh sách lệnh review/testcase. Phản hồi này không gọi Gemini. Comment không gọi bot, mention sai như `@gwen-review`, người không có quyền và comment của bot vẫn được bỏ qua. Nếu comment có một lệnh hợp lệ, bot xử lý lệnh đó theo quy tắc phía trên.
+
 Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hiển thị và tài khoản đăng review vẫn do GitHub App quản lý; cấu hình trong repo không tự đổi tên App hoặc tạo hai tài khoản GitHub.
 
 ## Tính năng
@@ -34,6 +36,8 @@ Gọi `@gw tc` hoặc một alias tương ứng để Gwen phân tích diff Pyth
 Mỗi đề xuất gồm vị trí nghi lỗi, kỳ vọng, đoạn trích nguồn contract từ description/file đã đọc, nội dung test, đường dẫn lưu và lệnh chạy. Gwen kiểm tra schema, cú pháp Python, import khớp source đã đọc và vị trí finding trong diff. Thiếu contract, source hoặc fixture thì nêu giới hạn; không tự đặt yêu cầu để làm code thất bại.
 
 **Test đề xuất — chưa chạy:** bot không thực thi code PR hoặc test mới trên server. Kiểm tra cấu trúc không xác nhận test gọi đúng hành vi, contract đúng hay test sẽ thất bại. Người review cần kiểm tra nội dung rồi chạy trong môi trường phù hợp. Test pass không chứng minh code đúng trong mọi trường hợp.
+
+Loading, liên kết trả lời và thông báo lỗi của `testcase`/`tc`/`test` đều dùng nhãn **testcase**. Trạng thái lỗi testcase không phải một review mới và không gửi approve/request changes.
 
 Trước khi đăng kết quả, bot đọc lại head. Nếu PR đã đổi commit, comment ghi **stale**, giữ SHA cũ và hướng dẫn gọi lại. Đây là kiểm tra tại thời điểm công bố, không khóa PR khỏi cập nhật tiếp theo.
 
