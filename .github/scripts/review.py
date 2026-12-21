@@ -202,7 +202,18 @@ def call_gemini_review(
 ) -> ReviewResult | None:
     enforce_zero_cost_guard(model, diff_text)
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=60_000,
+            retry_options=types.HttpRetryOptions(
+                attempts=3,
+                initial_delay=2,
+                max_delay=8,
+                http_status_codes=[500, 502, 503, 504],
+            ),
+        ),
+    )
     user_prompt = (
         f"PR Title: {pr_title}\n"
         f"PR Description: {pr_body or '(Không có mô tả)'}\n\n"

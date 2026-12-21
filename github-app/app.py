@@ -74,6 +74,8 @@ def _get_installation_token(installation_id: int) -> str:
 
 
 def _handle_review_job(repo: str, pr_number: int, installation_id: int) -> None:
+    started = time.monotonic()
+    logger.info("Bắt đầu review %s#%s model=%s", repo, pr_number, GEMINI_MODEL)
     try:
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
         if not gemini_api_key:
@@ -88,7 +90,10 @@ def _handle_review_job(repo: str, pr_number: int, installation_id: int) -> None:
             gemini_api_key=gemini_api_key,
             model=GEMINI_MODEL,
         )
-        logger.info("Hoàn tất review %s#%s -> %s", repo, pr_number, result)
+        logger.info(
+            "Kết quả review %s#%s sau %.1fs -> %s",
+            repo, pr_number, time.monotonic() - started, result,
+        )
     except ValueError as guard_err:
         logger.warning("Cost guard chặn job %s#%s: %s", repo, pr_number, guard_err)
     except Exception:

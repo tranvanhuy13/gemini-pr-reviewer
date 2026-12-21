@@ -28,7 +28,9 @@ Cài App vào các repo cần dùng, rồi comment `@gemini-bot review` trên m�
 Production domain phải truy cập được từ GitHub, không yêu cầu đăng nhập Vercel.
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có
-hàng đợi bền vững hoặc tự retry. Giới hạn cấu hình là 300 giây; tác vụ có thể
+hàng đợi bền vững hoặc tự chạy lại toàn bộ job. Lệnh gọi Gemini có timeout
+60 giây mỗi lần và tối đa 3 lần thử cho lỗi HTTP 500/502/503/504, với thời gian
+chờ tăng dần; HTTP 429 dừng ngay. Giới hạn function là 300 giây; tác vụ có thể
 bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
 kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
