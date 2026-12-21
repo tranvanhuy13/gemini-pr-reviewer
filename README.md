@@ -107,6 +107,8 @@ gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash
 → gemini-3.5-flash-lite → gemini-3.1-flash-lite
 ```
 
+Thông báo timeout, quá tải và chuyển model được cập nhật ngay trong cùng một comment tiến trình, thay thế trạng thái trước đó; bot không đăng thêm comment riêng cho từng lần fallback. Nếu thất bại, comment này giữ lý do cuối cùng.
+
 Mỗi model có tối đa 2 lần thử, timeout tối đa 15 giây/lần, chờ retry 1–2 giây. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
 
 Bot không ghi nhớ model fallback giữa các yêu cầu, không polling quota và không tự chạy lại yêu cầu cũ. Danh sách model là allowlist của ứng dụng; khả năng truy cập, quota và chi phí phụ thuộc tài khoản Google.

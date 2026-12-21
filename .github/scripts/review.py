@@ -579,9 +579,7 @@ def _run_pr_review(
                         "Không có model khả dụng: các model đã thử đang quá tải, timeout "
                         "hoặc hết quota ngày. Chưa có review được đăng."
                     )
-            progress.track_status(post_status_comment(
-                repo, pr_number, headers, message, request_comment_id, deadline=deadline,
-            ))
+            progress.phase(message)
             continue
         except ModelUnavailable as exc:
             last_unavailable = exc
@@ -600,18 +598,13 @@ def _run_pr_review(
                 message += (f"Sau tối đa {MODEL_ATTEMPTS} lần thử, đang chuyển xuống "
                             f"`{candidates[index + 1]}` để tiếp tục review.")
                 progress.phase(message)
-                progress.track_status(post_status_comment(
-                    repo, pr_number, headers, message, request_comment_id, deadline=deadline,
-                ))
                 continue
             message += (
                 "Chưa có review được đăng. Đã dừng ở model cuối hoặc lỗi không cho phép fallback. "
                 "Bạn có thể thử lại bằng `@gwen review`."
             )
-            progress.track_status(post_status_comment(
-                repo, pr_number, headers, message, request_comment_id, deadline=deadline,
-            ))
-            return {"status": "unavailable", "model": candidate, "reason": exc.reason}
+            return {"status": "unavailable", "model": candidate, "reason": exc.reason,
+                    "message": message}
 
         report_count = len(artifact_context["reports"])
         context_note = f"Context: PR description + {report_count} artifact report(s)."
@@ -621,7 +614,8 @@ def _run_pr_review(
         result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, deadline=deadline)
         return {"status": "reviewed", "model": candidate, **result}
     if last_unavailable is not None:
-        return {"status": "unavailable", "model": last_unavailable.model, "reason": last_unavailable.reason}
+        return {"status": "unavailable", "model": last_unavailable.model,
+                "reason": last_unavailable.reason, "message": message}
     return {"status": "daily_quota_exhausted", "models": list(candidates)}
 
 

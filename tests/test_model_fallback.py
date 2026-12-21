@@ -67,8 +67,9 @@ class ModelFallbackTests(unittest.TestCase):
             list(review.MODEL_PRIORITY[:3]),
         )
         self.assertEqual(result["model"], "gemini-3.6-flash")
-        self.assertEqual(self.mocks["post_status_comment"].call_count, 2)
-        self.assertEqual(self.mocks["post_status_comment"].call_args.args[-1], 456)
+        self.mocks["post_status_comment"].assert_not_called()
+        messages = [item.args[0] for item in self.progress.phase.call_args_list]
+        self.assertEqual(sum("Đang chuyển xuống" in message for message in messages), 2)
         self.mocks["post_review"].assert_called_once()
 
     def test_all_daily_quotas_exhausted_reports_without_review(self):
@@ -87,7 +88,7 @@ class ModelFallbackTests(unittest.TestCase):
                 result = self.run_review()
                 self.assertEqual(result["reason"], reason)
                 call.assert_called_once()
-                self.assertIn(str(code), self.mocks["post_status_comment"].call_args.args[3])
+                self.assertIn(str(code), result["message"])
         self.mocks["post_review"].assert_not_called()
 
     def test_503_and_504_switch_down_and_report_reason(self):
@@ -99,10 +100,34 @@ class ModelFallbackTests(unittest.TestCase):
             result = self.run_review()
         self.assertEqual(result["model"], "gemini-3.6-flash")
         self.assertEqual([item.kwargs["model"] for item in call.call_args_list], list(review.MODEL_PRIORITY[:3]))
-        messages = [item.args[3] for item in self.mocks["post_status_comment"].call_args_list]
+        self.mocks["post_status_comment"].assert_not_called()
+        messages = [item.args[0] for item in self.progress.phase.call_args_list
+                    if "đang chuyển xuống" in item.args[0]]
         self.assertIn("503", messages[0])
         self.assertIn("gemini-3.8-flash", messages[0])
         self.assertIn("504", messages[1])
+
+    def test_timeout_chain_updates_one_comment_and_preserves_terminal_reason(self):
+        from review_progress import ReviewProgress
+
+        with patch.object(review, "ReviewProgress", ReviewProgress), patch(
+            "review_progress.requests.post"
+        ) as post, patch("review_progress.requests.patch") as update:
+            post.return_value.json.return_value = {"id": 99}
+            with patch.object(review, "call_gemini_review", side_effect=[
+                review.ModelUnavailable(model, "timeout", 504) for model in review.MODEL_PRIORITY
+            ]):
+                result = self.run_review()
+        self.assertEqual(result["status"], "unavailable")
+        post.assert_called_once()
+        self.mocks["post_status_comment"].assert_not_called()
+        for call in update.call_args_list:
+            self.assertTrue(call.args[0].endswith("/99"))
+        terminal = update.call_args.kwargs["json"]["body"]
+        self.assertIn("HTTP 504", terminal)
+        self.assertIn(review.MODEL_PRIORITY[-1], terminal)
+        self.assertNotIn("<img", terminal)
+        self.assertNotIn("đang chuyển xuống", terminal)
 
     def test_all_overloaded_models_stop_without_posting_review(self):
         with patch.object(review, "call_gemini_review", side_effect=[
@@ -133,7 +158,7 @@ class ModelFallbackTests(unittest.TestCase):
         ]):
             result = self.run_review()
         self.assertEqual(result["status"], "unavailable")
-        self.assertNotIn("Tất cả model trong chuỗi fallback đã hết quota", self.mocks["post_status_comment"].call_args.args[3])
+        self.assertNotIn("Tất cả model trong chuỗi fallback đã hết quota", result["message"])
 
     def test_budget_exhaustion_stops_before_next_model(self):
         with patch.object(review.time, "monotonic", return_value=100) as clock:
