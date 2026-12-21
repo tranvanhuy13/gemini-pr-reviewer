@@ -9,18 +9,52 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, Field
 
-ALLOWED_FREE_MODELS = frozenset({
+MODEL_PRIORITY = (
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-})
+)
+ALLOWED_FREE_MODELS = frozenset(MODEL_PRIORITY)
 
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 MAX_DIFF_CHARS = 120_000
 MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
+
+
+class DailyQuotaExceeded(Exception):
+    pass
+
+
+class ModelUnavailable(Exception):
+    def __init__(self, model: str, reason: str, http_status: int | None = None):
+        self.model = model
+        self.reason = reason
+        self.http_status = http_status
+        super().__init__(f"{model}: {reason} (HTTP {http_status})")
+
+
+def is_daily_quota_error(exc: errors.APIError) -> bool:
+    """Only explicit daily quota evidence permits switching models."""
+    if exc.code != 429:
+        return False
+    payload = exc.details or {}
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error", payload)
+    for detail in error.get("details", []):
+        if detail.get("@type", "").endswith("google.rpc.QuotaFailure"):
+            for violation in detail.get("violations", []):
+                quota_id = violation.get("quotaId", "").lower()
+                if (
+                    ("perday" in quota_id or "per_day" in quota_id)
+                    and ("requests" in quota_id or "tokens" in quota_id)
+                    and "permodel" in quota_id
+                ):
+                    return True
+    return False
 
 
 class ReviewComment(BaseModel):
@@ -199,7 +233,7 @@ def call_gemini_review(
     pr_body: str,
     diff_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
-) -> ReviewResult | None:
+) -> ReviewResult:
     enforce_zero_cost_guard(model, diff_text)
 
     client = genai.Client(
@@ -232,11 +266,20 @@ def call_gemini_review(
                 response_schema=ReviewResult,
             ),
         )
-    except errors.ClientError as exc:
-        if exc.code == 429:
-            print("[COST_GUARD] Đã chạm hạn mức Free Tier (HTTP 429). Dừng an toàn, không tính phí.")
-            return None
-        raise
+    except errors.APIError as exc:
+        if is_daily_quota_error(exc):
+            raise DailyQuotaExceeded(model) from exc
+        reason = {
+            429: "rate_limited",
+            401: "authentication_error",
+            403: "access_denied",
+            404: "model_not_found",
+            503: "overloaded",
+            504: "timeout",
+        }.get(exc.code, "api_error")
+        raise ModelUnavailable(model, reason, exc.code) from exc
+    finally:
+        client.close()
 
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
@@ -300,7 +343,7 @@ def post_review(
 
     event = "REQUEST_CHANGES" if has_blocker else "COMMENT"
 
-    summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
+    summary_parts = [f"### 🤖 huy reviewer\n\n{review.summary}"]
     if fallback_comments:
         summary_parts.append(
             "\n---\n**Các nhận xét ngoài phạm vi diff hunk (không thể gắn inline):**\n\n"
@@ -324,7 +367,7 @@ def post_review(
         fallback_payload = {
             "commit_id": commit_sha,
             "body": (
-                f"### 🤖 Gemini Code Review\n\n{review.summary}\n\n"
+                f"### 🤖 huy reviewer\n\n{review.summary}\n\n"
                 "**Chi tiết nhận xét (đã gom tổng quan do giới hạn vị trí diff):**\n\n"
                 + "\n\n".join(all_fallback)
             ),
@@ -337,12 +380,33 @@ def post_review(
     return {"event": event, "inline_comments": len(inline_comments), "fallback_comments": len(fallback_comments)}
 
 
+def post_status_comment(
+    repo: str,
+    pr_number: int | str,
+    headers: dict[str, str],
+    message: str,
+    request_comment_id: int | None = None,
+) -> None:
+    body = "### 🤖 huy reviewer — trạng thái model\n\n"
+    if request_comment_id:
+        body += (
+            f"Trả lời [yêu cầu review](https://github.com/{repo}/pull/{pr_number}"
+            f"#issuecomment-{request_comment_id}).\n\n"
+        )
+    resp = requests.post(
+        f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments",
+        headers=headers, json={"body": body + message}, timeout=15,
+    )
+    resp.raise_for_status()
+
+
 def run_pr_review(
     repo: str,
     pr_number: int | str,
     github_token: str,
     gemini_api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
+    request_comment_id: int | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
     headers = github_headers(github_token)
@@ -355,18 +419,52 @@ def run_pr_review(
         print(f"[INFO] {repo}#{pr_number}: Không có diff text để review.")
         return {"status": "skipped", "reason": "empty_diff"}
 
-    review = call_gemini_review(
-        api_key=gemini_api_key,
-        pr_title=pr_info.get("title", ""),
-        pr_body=pr_info.get("body", ""),
-        diff_text=diff_text,
-        model=model,
-    )
-    if review is None:
-        return {"status": "rate_limited"}
+    enforce_zero_cost_guard(model, diff_text)
+    candidates = MODEL_PRIORITY[MODEL_PRIORITY.index(model):]
+    for index, candidate in enumerate(candidates):
+        try:
+            review = call_gemini_review(
+                api_key=gemini_api_key,
+                pr_title=pr_info.get("title", ""),
+                pr_body=pr_info.get("body", ""),
+                diff_text=diff_text,
+                model=candidate,
+            )
+        except DailyQuotaExceeded:
+            if index + 1 < len(candidates):
+                message = (
+                    f"`{candidate}` đã hết quota ngày theo phản hồi của Gemini. "
+                    f"Đang chuyển xuống `{candidates[index + 1]}`."
+                )
+            else:
+                message = (
+                    "Tất cả model trong chuỗi fallback đã hết quota ngày. "
+                    "Chưa có review được đăng. Hãy thử lại sau khi quota được đặt lại."
+                )
+            post_status_comment(repo, pr_number, headers, message, request_comment_id)
+            continue
+        except ModelUnavailable as exc:
+            descriptions = {
+                "overloaded": "đang quá tải",
+                "timeout": "không phản hồi kịp thời",
+                "rate_limited": "bị giới hạn lượt gọi; API chưa xác nhận hết quota ngày",
+                "model_not_found": "không tồn tại hoặc chưa hỗ trợ API này",
+                "authentication_error": "không xác thực được API key",
+                "access_denied": "chưa được cấp quyền truy cập",
+                "api_error": "gặp lỗi API",
+            }
+            message = (
+                f"`{candidate}` {descriptions[exc.reason]} (HTTP {exc.http_status}). "
+                "Chưa có review được đăng. Chỉ đổi model khi API xác nhận hết quota ngày. "
+                "Bạn có thể thử lại bằng `@huy-reviewer review`."
+            )
+            post_status_comment(repo, pr_number, headers, message, request_comment_id)
+            return {"status": "unavailable", "model": candidate, "reason": exc.reason}
 
-    result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file)
-    return {"status": "reviewed", **result}
+        review.summary = f"Model: `{candidate}`\n\n{review.summary}"
+        result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file)
+        return {"status": "reviewed", "model": candidate, **result}
+    return {"status": "daily_quota_exhausted", "models": list(candidates)}
 
 
 def main() -> None:
@@ -390,7 +488,12 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        run_pr_review(repo=repo, pr_number=pr_number, github_token=github_token, gemini_api_key=gemini_api_key)
+        comment_id = os.getenv("REQUEST_COMMENT_ID", "")
+        run_pr_review(
+            repo=repo, pr_number=pr_number, github_token=github_token,
+            gemini_api_key=gemini_api_key,
+            request_comment_id=int(comment_id) if comment_id.isdigit() else None,
+        )
     except ValueError as guard_err:
         print(str(guard_err))
         sys.exit(0)

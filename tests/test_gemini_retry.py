@@ -11,18 +11,25 @@ import review
 
 
 class GeminiRetryTests(unittest.TestCase):
-    def run_with_statuses(self, statuses):
+    def run_with_statuses(self, statuses, daily_quota=False):
         calls = []
+        self.calls = calls
         original_client = genai.Client
 
         def respond(request):
             calls.append(request)
             status = statuses[len(calls) - 1]
             if status != 200:
-                return httpx.Response(status, json={"error": {
+                error = {
                     "code": status, "message": "Temporary test error",
                     "status": "UNAVAILABLE" if status == 503 else "RESOURCE_EXHAUSTED",
-                }})
+                }
+                if daily_quota:
+                    error["details"] = [{
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}],
+                    }]
+                return httpx.Response(status, json={"error": error})
             result = json.dumps({"summary": "Reviewed", "comments": []})
             return httpx.Response(200, json={"candidates": [{
                 "content": {"role": "model", "parts": [{"text": result}]},
@@ -50,13 +57,21 @@ class GeminiRetryTests(unittest.TestCase):
         self.assertEqual(result.summary, "Reviewed")
 
     def test_429_stops_without_retry(self):
-        result, count = self.run_with_statuses([429])
-        self.assertIsNone(result)
-        self.assertEqual(count, 1)
+        with self.assertRaises(review.ModelUnavailable) as caught:
+            self.run_with_statuses([429])
+        self.assertEqual(caught.exception.reason, "rate_limited")
+        self.assertEqual(len(self.calls), 1)
 
     def test_persistent_503_stops_after_three_attempts(self):
-        with self.assertRaises(errors.ServerError):
+        with self.assertRaises(review.ModelUnavailable) as caught:
             self.run_with_statuses([503, 503, 503])
+        self.assertEqual(caught.exception.reason, "overloaded")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_daily_quota_429_is_classified_without_retry(self):
+        with self.assertRaises(review.DailyQuotaExceeded):
+            self.run_with_statuses([429], daily_quota=True)
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == "__main__":

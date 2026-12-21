@@ -1,4 +1,36 @@
-# gemini-pr-reviewer
+# huy reviewer
+
+Bot review PR bằng Gemini. Lệnh gọi: **`@huy-reviewer review`**.
+Lệnh cũ `@gemini-bot review` vẫn được hỗ trợ.
+
+## Ưu tiên model và phản hồi tình trạng
+
+Mỗi yêu cầu bắt đầu lại từ model cấu hình trong `GEMINI_MODEL` (đặt là
+`gemini-4-hydrogen`). Khi API xác nhận hết quota **ngày** qua `QuotaFailure`
+với `quotaId` chứa `PerDay`, bot lần lượt chuyển xuống:
+
+`gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash-lite → gemini-3.1-flash-lite`.
+
+Bot không ghi nhớ model fallback giữa các yêu cầu. Khi quota của model mạnh
+nhất hồi lại, yêu cầu review kế tiếp dùng lại model đó ngay. Không có polling
+để kiểm tra quota khi không có yêu cầu review, cũng không tự chạy lại job cũ.
+
+Lỗi 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày.
+Model quá tải (503), timeout (504), thiếu quyền hoặc lỗi xác thực sẽ được báo
+bằng comment trên PR có liên kết tới comment yêu cầu; bot dừng thay vì đổi
+model. Nếu hết quota ngày của mọi model, bot báo rõ và không đăng review giả.
+Review thành công ghi model thực sự đã dùng. Danh sách model là allowlist
+của ứng dụng; quota và chi phí thực tế phụ thuộc cấu hình tài khoản Google.
+
+## Áp dụng sau khi merge PR
+
+1. Trên Vercel, đặt `GEMINI_MODEL=gemini-4-hydrogen` cho Production/Preview
+   và redeploy commit đã merge. Việc fallback không thay đổi biến này.
+2. Trong GitHub App **General**, đổi **GitHub App name** thành `huy reviewer`
+   rồi Save. Xác nhận slug/login GitHub cấp là `huy-reviewer` /
+   `huy-reviewer[bot]`; tên có thể đã được người khác dùng.
+   Chỉ đổi tiêu đề trong mã không thay đổi danh tính bot do GitHub quản lý.
+   Không cần tạo lại App, private key hoặc installation khi chỉ đổi tên.
 
 ## Deploy GitHub App lên Vercel
 
@@ -24,17 +56,18 @@ Redeploy sau khi thay đổi biến môi trường. Kiểm tra `/health` trả
 Trong GitHub App, đặt Webhook URL thành `https://<production-domain>/webhook`,
 giữ SSL verification bật và đăng ký sự kiện **Issue comment** cùng quyền
 **Contents: Read**, **Issues: Read and write**, **Pull requests: Read and write**.
-Cài App vào các repo cần dùng, rồi comment `@gemini-bot review` trên một PR.
+Cài App vào các repo cần dùng, rồi comment `@huy-reviewer review` trên một PR.
 Production domain phải truy cập được từ GitHub, không yêu cầu đăng nhập Vercel.
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có
 hàng đợi bền vững hoặc tự chạy lại toàn bộ job. Lệnh gọi Gemini có timeout
 60 giây mỗi lần và tối đa 3 lần thử cho lỗi HTTP 500/502/503/504, với thời gian
-chờ tăng dần; HTTP 429 dừng ngay. Giới hạn function là 300 giây; tác vụ có thể
+chờ tăng dần; HTTP 429 không retry cùng model, chỉ fallback khi xác nhận hết
+quota ngày như trên. Giới hạn function là 300 giây; tác vụ có thể
 bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
 kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
-Bot review code tự động trên GitHub Pull Request bằng GitHub Actions và Gemini API (`gemini-2.5-flash`, Python 3.12).
+Bot review code tự động trên GitHub Pull Request bằng GitHub Actions và Gemini API (ưu tiên `gemini-4-hydrogen`, Python 3.12).
 
 ## Cấu trúc dự án
 
@@ -64,10 +97,10 @@ gemini-pr-reviewer/
 
 3. **Kích hoạt review**
    - Mở một Pull Request bất kỳ trên repo.
-   - Để lại comment có chứa `@gemini-bot review`.
+   - Để lại comment có chứa `@huy-reviewer review`.
    - Bot sẽ tự động đọc diff, phân tích bằng Gemini, đăng inline comment kèm nút **Commit suggestion** và đặt trạng thái `REQUEST_CHANGES` nếu có lỗi `BLOCKER` (hoặc `COMMENT` nếu chỉ có `SUGGESTION`).
 
 ## Tùy biến nhanh
 
-- Đổi model bằng cách đặt biến môi trường `GEMINI_MODEL` trong `.github/workflows/gemini-review.yml` (mặc định: `gemini-2.5-flash`).
+- Đổi model ưu tiên bằng biến `GEMINI_MODEL` (mặc định: `gemini-4-hydrogen`).
 - Nếu muốn bot tự động `APPROVE` khi không có `BLOCKER`, đổi `"COMMENT"` thành `"APPROVE"` tại hàm `post_review` trong `.github/scripts/review.py`.

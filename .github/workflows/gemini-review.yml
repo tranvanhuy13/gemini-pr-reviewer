@@ -1,4 +1,4 @@
-name: Gemini PR Code Review
+name: huy reviewer
 
 on:
   issue_comment:
@@ -14,7 +14,8 @@ jobs:
     if: >-
       github.event.issue.pull_request != null &&
       github.event.comment.user.type != 'Bot' &&
-      contains(github.event.comment.body, '@gemini-bot review')
+      (contains(github.event.comment.body, '@huy-reviewer review') ||
+       contains(github.event.comment.body, '@gemini-bot review'))
     runs-on: ubuntu-latest
 
     steps:
@@ -31,10 +32,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Gemini Code Review
+      - name: Run huy reviewer
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PR_NUMBER: ${{ github.event.issue.number }}
           REPO: ${{ github.repository }}
+          GEMINI_MODEL: gemini-4-hydrogen
+          REQUEST_COMMENT_ID: ${{ github.event.comment.id }}
         run: python .github/scripts/review.py
