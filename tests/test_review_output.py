@@ -45,10 +45,10 @@ class ReviewOutputTests(unittest.TestCase):
         self.assertEqual(inline["body"], "**[BLOCKER]** " + self.suggestion)
         self.assertEqual(result["inline_comments"], 1)
 
-    def test_suggestion_only_stays_comment_review(self):
+    def test_suggestion_only_approves_with_inline_suggestion(self):
         self.comment.severity = "SUGGESTION"
         _, post = self.submit([self.comment])
-        self.assertEqual(post.call_args.kwargs["json"]["event"], "COMMENT")
+        self.assertEqual(post.call_args.kwargs["json"]["event"], "APPROVE")
         self.assertIn("```suggestion", post.call_args.kwargs["json"]["comments"][0]["body"])
 
     def test_no_findings_approves_with_merge_ready_comment(self):
@@ -60,6 +60,18 @@ class ReviewOutputTests(unittest.TestCase):
         self.assertIn("Review summary", payload["body"])
         self.assertIn("✅ Approve — Sẵn sàng để merge", payload["body"])
         self.assertIn("kiểm tra CI", payload["body"])
+        self.assertEqual(result["event"], "APPROVE")
+
+    def test_approval_survives_rejected_inline_positions(self):
+        self.comment.severity = "SUGGESTION"
+        rejected = MagicMock(status_code=422, text="Invalid position")
+        accepted = MagicMock(status_code=200)
+        result, post = self.submit([self.comment], [rejected, accepted])
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs["json"]["event"], "APPROVE")
+            self.assertIn("✅ Approve — Sẵn sàng để merge", call.kwargs["json"]["body"])
+        self.assertIn(self.suggestion, post.call_args.kwargs["json"]["body"])
         self.assertEqual(result["event"], "APPROVE")
 
     def test_rejected_inline_positions_keep_summary_and_suggestion(self):

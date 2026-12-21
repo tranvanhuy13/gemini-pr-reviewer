@@ -403,15 +403,13 @@ def post_review(
         else:
             fallback_comments.append(format_fallback_comment(c))
 
-    event = "REQUEST_CHANGES" if has_blocker else "COMMENT"
-    if not review.comments:
-        event = "APPROVE"
+    event = "REQUEST_CHANGES" if has_blocker else "APPROVE"
 
     summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
     if event == "APPROVE":
         summary_parts.append(
             "\n### ✅ Approve — Sẵn sàng để merge\n\n"
-            "Gwen không phát hiện lỗi hoặc đề xuất cần xử lý trong phạm vi review. "
+            "Gwen không phát hiện lỗi chặn merge trong phạm vi review. "
             "Code đã sẵn sàng để merge khi các kiểm tra CI và điều kiện bảo vệ nhánh được đáp ứng."
         )
     if fallback_comments:
@@ -437,7 +435,7 @@ def post_review(
         fallback_payload = {
             "commit_id": commit_sha,
             "body": (
-                f"### 🤖 Gemini Code Review\n\n{review.summary}\n\n"
+                summary_body + "\n\n"
                 "**Chi tiết nhận xét (đã gom tổng quan do giới hạn vị trí diff):**\n\n"
                 + "\n\n".join(all_fallback)
             ),
