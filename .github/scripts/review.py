@@ -55,9 +55,12 @@ Quy tắc bắt buộc:
 2. `path` phải khớp chính xác đường dẫn file trong diff.
 3. `line` là số nguyên tương ứng nhãn [L...]. Chỉ thêm `start_line` khi thay thế nhiều dòng liên tiếp (phải thỏa `start_line < line` và cùng nằm trong một hunk).
 4. Trong `body`, giải thích ngắn gọn vấn đề và BẮT BUỘC dùng cú pháp GitHub suggestion block để người dùng bấm "Commit suggestion":
+
 ```suggestion
 <đoạn code đã sửa thay thế đúng cho dòng đó (hoặc dải từ start_line đến line), giữ nguyên indentation>
 ```
+
+- Phải có một dòng trống (\n\n) trước ```suggestion, đặt ``` đóng trên dòng riêng, và giữ nguyên chính xác số khoảng trắng thụt lề (indentation) của từng dòng code trong block suggestion giống hệt file gốc.
 5. Đặt `severity` là `"BLOCKER"` cho bug nghiêm trọng, lỗ hổng bảo mật, lỗi logic/crash; `"SUGGESTION"` cho tối ưu, readability, style.
 6. Không nhận xét vụn vặt nếu code đã ổn; nếu không có vấn đề gì thì trả `"comments": []`.
 """
@@ -211,6 +214,13 @@ def format_fallback_comment(c: ReviewComment) -> str:
     return f"#### [{c.severity}] `{c.path}` ({line_info})\n\n{c.body}"
 
 
+def normalize_suggestion_block(body: str) -> str:
+    """Đảm bảo có dòng trống (\\n\\n) trước ```suggestion và ``` đóng nằm trên dòng riêng."""
+    body = re.sub(r"([^\n])\n?(```suggestion)", r"\1\n\n\2", body)
+    body = re.sub(r"([^\n`])(```)(?=\s|$)", r"\1\n\2", body)
+    return body
+
+
 def post_review(
     repo: str,
     pr_number: str,
@@ -227,7 +237,7 @@ def post_review(
         if c.severity == "BLOCKER":
             has_blocker = True
 
-        body_with_badge = f"**[{c.severity}]** {c.body}"
+        body_with_badge = f"**[{c.severity}]** {normalize_suggestion_block(c.body)}"
         if is_valid_inline_range(c.path, c.line, c.start_line, valid_hunks_by_file):
             payload_comment: dict = {
                 "path": c.path,
