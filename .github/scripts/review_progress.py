@@ -20,6 +20,7 @@ class ReviewProgress:
         self.model = model
         self.request_comment_id = request_comment_id
         self.comment_id = None
+        self.status_comment_ids = set()
         self.started = time.monotonic()
 
     def _body(self, message, loading=False):
@@ -46,7 +47,8 @@ class ReviewProgress:
             )
             response.raise_for_status()
             comment_id = response.json().get("id")
-            if isinstance(comment_id, int) and not isinstance(comment_id, bool):
+            if (isinstance(comment_id, int) and not isinstance(comment_id, bool)
+                    and comment_id > 0 and comment_id != self.request_comment_id):
                 self.comment_id = comment_id
         except (requests.RequestException, ValueError):
             logger.warning("Không thể tạo comment tiến trình cho %s#%s", self.repo, self.pr_number)
@@ -67,9 +69,42 @@ class ReviewProgress:
     def phase(self, message):
         self._update(message, loading=True)
 
+    def track_status(self, comment_id):
+        if (isinstance(comment_id, int) and not isinstance(comment_id, bool)
+                and comment_id > 0 and comment_id != self.request_comment_id):
+            self.status_comment_ids.add(comment_id)
+
+    def _cleanup_after_review(self):
+        # Only IDs returned when this job creates temporary comments are owned.
+        # Never list/delete user comments, review threads, or another running job.
+        deadline = time.monotonic() + 12
+        pending = sorted(self.status_comment_ids)
+        if self.comment_id is not None:
+            pending.append(self.comment_id)
+        for comment_id in dict.fromkeys(pending):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                response = requests.delete(
+                    f"https://api.github.com/repos/{self.repo}/issues/comments/{comment_id}",
+                    headers=self.headers, timeout=min(4, remaining),
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
+                self.status_comment_ids.discard(comment_id)
+                if comment_id == self.comment_id:
+                    self.comment_id = None
+            except requests.RequestException:
+                logger.warning("Không thể dọn comment trạng thái %s cho %s#%s",
+                               comment_id, self.repo, self.pr_number)
+
     def finish(self, result):
         status = result.get("status")
         if status == "reviewed":
+            self._cleanup_after_review()
+            if self.comment_id is None:
+                return
             message = (f"✅ **Review hoàn tất** bằng `{result.get('model', self.model)}`. "
                        f"[Xem kết quả](https://github.com/{self.repo}/pull/{self.pr_number}).")
         elif status == "daily_quota_exhausted":

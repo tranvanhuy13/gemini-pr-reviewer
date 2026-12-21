@@ -199,6 +199,12 @@ class StatusCommentTests(unittest.TestCase):
         self.assertIn("Model overloaded", body)
         post.return_value.raise_for_status.assert_called_once()
 
+    def test_status_comment_returns_created_id_for_cleanup(self):
+        with patch.object(review.requests, "post") as post:
+            post.return_value.json.return_value = {"id": 123}
+            comment_id = review.post_status_comment("owner/repo", 1, {}, "Status", 456)
+        self.assertEqual(comment_id, 123)
+
 
 if __name__ == "__main__":
     unittest.main()

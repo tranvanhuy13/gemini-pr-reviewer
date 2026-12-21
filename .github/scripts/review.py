@@ -449,7 +449,7 @@ def post_status_comment(
     message: str,
     request_comment_id: int | None = None,
     deadline=None,
-) -> None:
+) -> int | None:
     body = "### 🤖 huy reviewer — trạng thái model\n\n"
     if request_comment_id:
         body += (
@@ -461,6 +461,8 @@ def post_status_comment(
         headers=headers, json={"body": body + message}, timeout=request_timeout(deadline, 15),
     )
     resp.raise_for_status()
+    comment_id = resp.json().get("id")
+    return comment_id if isinstance(comment_id, int) and not isinstance(comment_id, bool) else None
 
 
 def run_pr_review(
@@ -532,7 +534,9 @@ def _run_pr_review(
                         "Không có model khả dụng: các model đã thử đang quá tải, timeout "
                         "hoặc hết quota ngày. Chưa có review được đăng."
                     )
-            post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
+            progress.track_status(post_status_comment(
+                repo, pr_number, headers, message, request_comment_id, deadline=deadline,
+            ))
             continue
         except ModelUnavailable as exc:
             last_unavailable = exc
@@ -551,13 +555,17 @@ def _run_pr_review(
                 message += (f"Sau tối đa {MODEL_ATTEMPTS} lần thử, đang chuyển xuống "
                             f"`{candidates[index + 1]}` để tiếp tục review.")
                 progress.phase(message)
-                post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
+                progress.track_status(post_status_comment(
+                    repo, pr_number, headers, message, request_comment_id, deadline=deadline,
+                ))
                 continue
             message += (
                 "Chưa có review được đăng. Đã dừng ở model cuối hoặc lỗi không cho phép fallback. "
                 "Bạn có thể thử lại bằng `@huy-reviewer review`."
             )
-            post_status_comment(repo, pr_number, headers, message, request_comment_id, deadline=deadline)
+            progress.track_status(post_status_comment(
+                repo, pr_number, headers, message, request_comment_id, deadline=deadline,
+            ))
             return {"status": "unavailable", "model": candidate, "reason": exc.reason}
 
         report_count = len(artifact_context["reports"])
