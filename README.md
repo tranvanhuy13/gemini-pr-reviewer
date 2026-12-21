@@ -27,9 +27,18 @@ của repo bot sau merge. Text vẫn đọc được nếu ảnh bị chặn ho�
 Nguồn tạo GIF là `scripts/generate_loading_gif.py` (chạy bằng Python có Pillow;
 không cần Pillow trên server). Đây là hiệu ứng minh họa, không phải heartbeat.
 
-Comment kết thúc bỏ GIF và thay bằng kết quả/lý do dừng. Lỗi tạo/cập nhật
-comment không chặn review. Nếu function bị tắt đột ngột hoặc GitHub API không
-cho cập nhật, comment có thể giữ trạng thái cũ; cần kiểm tra nếu quá 5 phút.
+Sau khi GitHub xác nhận đăng review thành công, bot xóa comment loading và
+các comment trạng thái model do **chính lượt review đó** tạo ra, chỉ để lại
+review tóm tắt/inline và các suggestion. Không quét/xóa comment người dùng,
+comment của lượt khác hoặc thread review. ID comment tạm được theo dõi từ
+phản hồi tạo comment, không suy đoán từ nội dung/tiêu đề.
+
+Nếu review lỗi, hết quota hoặc hết thời gian thì giữ comment thông báo lý do
+và bỏ GIF. Cleanup có ngân sách riêng 12 giây; lỗi xóa không biến review thành
+công thành thất bại. Nếu xóa loading không được, bot cố cập nhật nó thành
+hoàn tất. Lỗi tạo/cập nhật comment không chặn review. Nếu function bị tắt đột
+ngột hoặc GitHub API không cho cập nhật/xóa, comment có thể giữ trạng thái cũ;
+cần kiểm tra nếu quá 5 phút.
 Không có polling hay job nền riêng để cập nhật comment sau khi instance dừng.
 
 ## Context: description và PR artifacts

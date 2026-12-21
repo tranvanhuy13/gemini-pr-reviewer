@@ -12,11 +12,15 @@ class ReviewProgressTests(unittest.TestCase):
     def setUp(self):
         post = patch("review_progress.requests.post")
         update = patch("review_progress.requests.patch")
+        delete = patch("review_progress.requests.delete")
         self.post = post.start()
         self.update = update.start()
+        self.delete = delete.start()
         self.addCleanup(post.stop)
         self.addCleanup(update.stop)
+        self.addCleanup(delete.stop)
         self.post.return_value.json.return_value = {"id": 99}
+        self.delete.return_value.status_code = 204
 
     def progress(self):
         return ReviewProgress("owner/repo", 1, {}, "gemini-4-hydrogen", 456)
@@ -31,12 +35,10 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertIn(ANIMATION_URL, initial)
         self.assertIn("Đang tải", initial)
         self.assertIn("#issuecomment-456", initial)
-        self.assertEqual(self.update.call_count, 3)
+        self.assertEqual(self.update.call_count, 2)
         for update in self.update.call_args_list:
             self.assertEqual(update.args[0], "https://api.github.com/repos/owner/repo/issues/comments/99")
-        terminal = self.update.call_args.kwargs["json"]["body"]
-        self.assertNotIn(ANIMATION_URL, terminal)
-        self.assertIn("Review hoàn tất", terminal)
+        self.assertTrue(self.delete.call_args.args[0].endswith("/99"))
 
     def test_failure_removes_loading_and_preserves_exception(self):
         with self.assertRaises(RuntimeError):
@@ -46,12 +48,14 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertNotIn(ANIMATION_URL, terminal)
         self.assertNotIn("private error", terminal)
         self.assertIn("đã dừng", terminal)
+        self.delete.assert_not_called()
 
     def test_every_terminal_status_removes_loading(self):
         for status in ["skipped", "unavailable", "daily_quota_exhausted", "budget_exhausted"]:
             with self.subTest(status=status), self.progress() as progress:
                 progress.finish({"status": status})
             self.assertNotIn(ANIMATION_URL, self.update.call_args.kwargs["json"]["body"])
+        self.delete.assert_not_called()
 
     def test_progress_api_failure_does_not_block_work(self):
         self.post.side_effect = requests.HTTPError("403")
@@ -61,6 +65,7 @@ class ReviewProgressTests(unittest.TestCase):
         self.update.assert_not_called()
 
     def test_patch_failure_does_not_fail_review(self):
+        self.delete.side_effect = requests.HTTPError("403")
         self.update.side_effect = requests.HTTPError("503")
         with self.progress() as progress:
             progress.finish({"status": "reviewed"})
@@ -71,7 +76,57 @@ class ReviewProgressTests(unittest.TestCase):
             second.finish({"status": "unavailable"})
             first.finish({"status": "reviewed"})
         self.assertTrue(self.update.call_args_list[0].args[0].endswith("/100"))
-        self.assertTrue(self.update.call_args_list[1].args[0].endswith("/99"))
+        self.assertTrue(self.delete.call_args.args[0].endswith("/99"))
+        self.assertEqual(self.update.call_count, 1)
+
+    def test_success_deletes_only_this_jobs_loading_and_status_ids(self):
+        with self.progress() as progress:
+            progress.track_status(101)
+            progress.track_status(102)
+            progress.track_status(101)
+            progress.track_status(456)  # Original user request must never be deleted.
+            progress.track_status(None)
+            progress.track_status(True)
+            progress.finish({"status": "reviewed"})
+        self.assertEqual([item.args[0].rsplit("/", 1)[-1] for item in self.delete.call_args_list],
+                         ["101", "102", "99"])
+        self.update.assert_not_called()
+
+    def test_failed_review_keeps_fallback_comments(self):
+        with self.progress() as progress:
+            progress.track_status(101)
+            progress.finish({"status": "unavailable"})
+        self.delete.assert_not_called()
+
+    def test_cleanup_failure_keeps_success_and_removes_animation(self):
+        self.delete.side_effect = requests.HTTPError("403")
+        with self.progress() as progress:
+            progress.finish({"status": "reviewed"})
+        terminal = self.update.call_args.kwargs["json"]["body"]
+        self.assertIn("Review hoàn tất", terminal)
+        self.assertNotIn(ANIMATION_URL, terminal)
+
+    def test_already_deleted_comment_is_treated_as_cleaned(self):
+        self.delete.return_value.status_code = 404
+        with self.progress() as progress:
+            progress.finish({"status": "reviewed"})
+        self.delete.return_value.raise_for_status.assert_not_called()
+        self.update.assert_not_called()
+
+    def test_original_request_id_cannot_be_used_as_loading_comment(self):
+        self.post.return_value.json.return_value = {"id": 456}
+        with self.progress() as progress:
+            progress.finish({"status": "reviewed", "event": "REQUEST_CHANGES"})
+        self.delete.assert_not_called()
+
+    def test_cleanup_stops_when_its_time_budget_is_exhausted(self):
+        with self.progress() as progress:
+            progress.track_status(101)
+            progress.track_status(102)
+            with patch("review_progress.time.monotonic", side_effect=[0, 0, 13, 13]):
+                progress.finish({"status": "reviewed"})
+        self.delete.assert_called_once()
+        self.assertTrue(self.delete.call_args.args[0].endswith("/101"))
 
 
 class ProgressIntegrationTests(unittest.TestCase):
