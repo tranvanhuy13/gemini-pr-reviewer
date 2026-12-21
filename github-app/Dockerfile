@@ -11,6 +11,7 @@ COPY .github/scripts/review_context.py .
 COPY .github/scripts/review_progress.py .
 COPY .github/scripts/testcase.py .
 COPY .github/scripts/testcase_context.py .
+COPY .github/scripts/testcase_selection.py .
 
 ENV PORT=8080
 EXPOSE 8080

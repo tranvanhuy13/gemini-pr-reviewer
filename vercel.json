@@ -4,7 +4,7 @@
   "functions": {
     "app.py": {
       "maxDuration": 300,
-      "includeFiles": "{github-app/app.py,.github/scripts/review.py,.github/scripts/review_context.py,.github/scripts/review_progress.py,.github/scripts/testcase.py,.github/scripts/testcase_context.py}"
+      "includeFiles": "{github-app/app.py,.github/scripts/review.py,.github/scripts/review_context.py,.github/scripts/review_progress.py,.github/scripts/testcase.py,.github/scripts/testcase_context.py,.github/scripts/testcase_selection.py}"
     }
   }
 }

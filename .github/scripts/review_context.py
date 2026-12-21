@@ -45,6 +45,12 @@ def read_artifact_zip(content: bytes, budget: int) -> str:
                 text = raw.decode("utf-8-sig")
             except UnicodeDecodeError:
                 continue
+            if path.name == "00-summary.json":
+                try:
+                    # Preserve a complete compact machine summary ahead of logs.
+                    text = json.dumps(json.loads(text), ensure_ascii=False)
+                except ValueError:
+                    continue
             block = f"File: {info.filename}\n{text}\n"
             remaining = budget - sum(map(len, chunks))
             if remaining <= 0:

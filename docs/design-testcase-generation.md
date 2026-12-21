@@ -67,13 +67,13 @@ Phù hợp kiến trúc hiện tại: webhook FastAPI gọi review trong Backgro
 
 1. Xác thực webhook và ALLOWED_USERS như hiện tại, nhận diện lệnh mới.
 2. Đọc PR, pin head repo/SHA và base SHA, lấy diff để tìm candidate.
-3. Đọc có giới hạn source thực tế, import liên quan, cấu hình test và test lân cận tại SHA đó. Diff đơn lẻ không đủ để xác định API/fixture.
-4. Gemini sinh tối đa 3 test cùng nguồn contract, giả định và file context đã dùng. Nếu context chưa đủ thì bỏ qua candidate và nêu lý do.
+3. Chuẩn hóa summary CI đúng SHA/repository, loại đúng dòng thêm mới đã được công cụ phân tích tĩnh báo lỗi. Dùng AST chọn tối đa 3 symbol còn lại, rồi lấy các đoạn source nguyên vẹn, import/helper/nơi gọi và test/fixture liên quan. Không gửi raw log, toàn bộ diff hoặc toàn bộ file cho model; thiếu summary hợp lệ không được coi là check pass.
+4. Gộp candidate trong một lượt Gemini để sinh test tối thiểu cùng nguồn contract/giả định. Model có thể yêu cầu một lần bổ sung symbol từ danh mục context đã đọc khi trả tests rỗng; không chấp nhận đường dẫn tùy ý hoặc lặp sửa test bị validation loại. Tổng 3 lượt gọi cho testcase, gồm bổ sung và fallback, tắt retry SDK ở các lượt này. Nếu context chưa đủ thì nêu lý do, không đoán.
 5. Validate schema, đường dẫn, kích thước và cú pháp test; bảo đảm test import code thật, không sao chép hàm nghi lỗi vào test. Kiểm tra cú pháp không đồng nghĩa chạy thành công.
 6. Đọc lại head trước khi công bố. Nếu đã đổi, đánh dấu stale; không gắn kết quả vào head mới.
 7. Cập nhật comment loading thành kết quả có nhãn `proposed` hoặc lý do không thể sinh test; không đăng comment lỗi thứ hai. Chỉ tạo comment thay thế nếu loading chưa tạo được hoặc đã bị xóa. Không diễn giải text từ model như kết quả runner.
 
-Giới hạn MVP: 20 file context, 100 KB/file, 60.000 ký tự source tổng, tối đa 10.000 ký tự/test. Giảm số candidate khi thiếu ngân sách; không bắt đầu bước model nếu không còn đủ thời gian đăng kết quả. Áp dụng cùng cost guard/fallback của review, không gọi model để sửa test lặp vô hạn.
+Giới hạn đọc MVP: 20 file context, 100 KB/file, 60.000 ký tự source tổng; prompt chọn khoảng 24.000 ký tự fragment source đã serialize và 4.000 ký tự description theo đoạn nguyên vẹn. Symbol không vừa ngân sách được hoãn, không cắt giữa hàm. Tối đa 10.000 ký tự/test. Giữ cost guard/allowlist model, nhưng ngân sách lượt gọi testcase được tính chung cho retry/fallback/bổ sung; review thường không đổi. Đo tổng token provider báo cho mọi lượt và token/test đề xuất qua validation; thiếu metadata phải đánh dấu chưa đủ dữ liệu, không giả định bằng 0 hoặc gọi đề xuất là test hữu ích đã chạy.
 
 ### Giai đoạn 2: chạy và xác nhận
 
