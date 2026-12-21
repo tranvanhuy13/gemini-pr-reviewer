@@ -51,12 +51,16 @@ class ReviewOutputTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["event"], "COMMENT")
         self.assertIn("```suggestion", post.call_args.kwargs["json"]["comments"][0]["body"])
 
-    def test_no_findings_still_posts_native_summary_review(self):
-        _, post = self.submit([])
+    def test_no_findings_approves_with_merge_ready_comment(self):
+        result, post = self.submit([])
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["event"], "COMMENT")
+        self.assertEqual(payload["event"], "APPROVE")
         self.assertEqual(payload["comments"], [])
         self.assertIn("Gemini Code Review", payload["body"])
+        self.assertIn("Review summary", payload["body"])
+        self.assertIn("✅ Approve — Sẵn sàng để merge", payload["body"])
+        self.assertIn("kiểm tra CI", payload["body"])
+        self.assertEqual(result["event"], "APPROVE")
 
     def test_rejected_inline_positions_keep_summary_and_suggestion(self):
         rejected = MagicMock(status_code=422, text="Invalid position")
