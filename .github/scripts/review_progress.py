@@ -21,6 +21,8 @@ class ReviewProgress:
         self.task = task
         self.request_comment_id = request_comment_id
         self.comment_id = None
+        self.finalized = False
+        self.terminal_attempted = False
         self.status_comment_ids = set()
         self.started = time.monotonic()
 
@@ -73,6 +75,32 @@ class ReviewProgress:
     def phase(self, message):
         self._update(message, loading=True)
 
+    def publish(self, body, timeout=10):
+        """Turn this request's loading comment into its sole terminal result.
+
+        Create a replacement only when the initial comment was unavailable or
+        GitHub explicitly confirms that it no longer exists. An ambiguous write
+        error must not cause a second POST.
+        """
+        self.terminal_attempted = True
+        if self.comment_id is not None:
+            response = requests.patch(
+                f"https://api.github.com/repos/{self.repo}/issues/comments/{self.comment_id}",
+                headers=self.headers, json={"body": body}, timeout=timeout,
+            )
+            if response.status_code == 404:
+                self.comment_id = None
+            else:
+                response.raise_for_status()
+                self.finalized = True
+                return
+        response = requests.post(
+            f"https://api.github.com/repos/{self.repo}/issues/{self.pr_number}/comments",
+            headers=self.headers, json={"body": body}, timeout=timeout,
+        )
+        response.raise_for_status()
+        self.finalized = True
+
     def track_status(self, comment_id):
         if (isinstance(comment_id, int) and not isinstance(comment_id, bool)
                 and comment_id > 0 and comment_id != self.request_comment_id):
@@ -104,6 +132,8 @@ class ReviewProgress:
                                comment_id, self.repo, self.pr_number)
 
     def finish(self, result):
+        if self.finalized:
+            return
         status = result.get("status")
         if status in ("reviewed", "testcase_generated"):
             self._cleanup_after_review()
@@ -126,6 +156,6 @@ class ReviewProgress:
         self._update(f"{message}\n\nThời gian xử lý: {time.monotonic() - self.started:.0f} giây.")
 
     def __exit__(self, exc_type, exc, traceback):
-        if exc_type is not None:
+        if exc_type is not None and not self.finalized:
             self._update(f"❌ **{self.task.capitalize()} gặp lỗi và đã dừng.** Kiểm tra comment trạng thái hoặc log trước khi thử lại.")
         return False

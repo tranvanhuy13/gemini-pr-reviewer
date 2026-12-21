@@ -3,12 +3,13 @@
 import ast
 import html
 import json
+import logging
 import re
 import time
 from typing import Literal
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from review import (
     DEFAULT_GEMINI_MODEL, MODEL_PRIORITY, REVIEW_BUDGET_SECONDS, DailyQuotaExceeded,
@@ -18,6 +19,8 @@ from review import (
 from review_context import get_artifact_context
 from review_progress import ReviewProgress
 from testcase_context import get_source_context, safe_path
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """Bạn sinh test tối thiểu để tái hiện lỗi hành vi trong PR Python.
 Trả JSON đúng schema. Tối đa 3 test. Không chạy code, không khẳng định đã xác nhận lỗi.
@@ -163,10 +166,39 @@ def run_pr_testcase(repo, pr_number, github_token, api_key, model=DEFAULT_GEMINI
     with ReviewProgress(repo, pr_number, headers, model, request_comment_id, task="testcase") as progress:
         try:
             outcome = _run(repo, pr_number, headers, api_key, model, request_comment_id, progress, deadline)
-        except ReviewBudgetExceeded:
-            outcome = {"status": "budget_exhausted"}
-        progress.finish(outcome)
+        except Exception as exc:
+            logger.exception("Testcase failed for %s#%s request=%s", repo, pr_number, request_comment_id)
+            outcome, message = testcase_failure(exc, model)
+            # The runner owns post-start failures; the webhook must not add a
+            # second status comment after the progress comment has been updated.
+            if not progress.terminal_attempted:
+                body = "### 🧪 Gwen — Testcase\n\n"
+                if request_comment_id:
+                    body += (f"[Yêu cầu testcase](https://github.com/{repo}/pull/{pr_number}"
+                             f"#issuecomment-{request_comment_id})\n\n")
+                try:
+                    # Separate, bounded delivery time remains available on budget exhaustion.
+                    progress.publish(body + message, timeout=10)
+                except requests.RequestException:
+                    logger.exception("Could not publish testcase failure for %s#%s", repo, pr_number)
         return outcome
+
+
+def testcase_failure(exc, model):
+    if isinstance(exc, ReviewBudgetExceeded):
+        return {"status": "budget_exhausted"}, "⏱️ **Testcase đã dừng vì hết thời gian xử lý.** Chưa sinh được test."
+    if isinstance(exc, ModelUnavailable):
+        detail = f"HTTP {exc.http_status}" if exc.http_status is not None else "timeout"
+        outcome = {"status": "unavailable", "model": exc.model, "reason": exc.reason, "http_status": exc.http_status}
+        return outcome, (f"⚠️ **Chưa sinh được testcase:** Gemini `{exc.model}` từ chối hoặc không hoàn tất yêu cầu "
+                         f"({detail}, `{exc.reason}`). Kiểm tra log trước khi thử lại; chưa có test mới.")
+    if isinstance(exc, (ValidationError, json.JSONDecodeError)):
+        reason, message = "invalid_response", "Phản hồi model không đúng cấu trúc testcase; không công bố test không hợp lệ."
+    elif isinstance(exc, requests.RequestException):
+        reason, message = "github_error", "Không hoàn tất việc đọc hoặc đăng dữ liệu GitHub."
+    else:
+        reason, message = "internal_error", "Có lỗi xử lý nội bộ; cần kiểm tra log trước khi thử lại."
+    return {"status": "failed", "model": model, "reason": reason}, f"❌ **Chưa sinh được testcase.** {message}"
 
 
 def _run(repo, number, headers, api_key, model, comment_id, progress, deadline):
@@ -208,8 +240,6 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline):
     body = format_result(result, sha, used_model, artifacts, source["notes"], stale)
     if comment_id:
         body += f"\n\n[Yêu cầu testcase](https://github.com/{repo}/pull/{number}#issuecomment-{comment_id})"
-    response = requests.post(f"https://api.github.com/repos/{repo}/issues/{number}/comments",
-                             headers=headers, json={"body": body}, timeout=request_timeout(deadline, 15))
-    response.raise_for_status()
+    progress.publish(body, timeout=request_timeout(deadline, 15))
     return {"status": "testcase_generated", "model": used_model, "head_sha": sha,
             "stale": stale, "test_count": len(result.tests)}

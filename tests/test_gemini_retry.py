@@ -12,7 +12,8 @@ import testcase
 
 
 class GeminiRetryTests(unittest.TestCase):
-    def run_with_statuses(self, statuses, daily_quota=False, deadline=None, schema=None, payload=None):
+    def run_with_statuses(self, statuses, daily_quota=False, deadline=None, schema=None, payload=None,
+                          reject_additional_properties=False):
         calls = []
         self.calls = calls
         original_client = genai.Client
@@ -20,6 +21,16 @@ class GeminiRetryTests(unittest.TestCase):
         def respond(request):
             calls.append(request)
             status = statuses[len(calls) - 1]
+            wire_schema = json.loads(request.content)["generationConfig"]["responseSchema"]
+            if reject_additional_properties and any(
+                f'"{key}"' in json.dumps(wire_schema)
+                for key in ("additionalProperties", "additional_properties")
+            ):
+                # Match the production API boundary, not just successful SDK serialization.
+                return httpx.Response(400, json={"error": {
+                    "code": 400, "status": "INVALID_ARGUMENT",
+                    "message": "Invalid JSON payload received. Unknown name additional_properties",
+                }})
             if isinstance(status, Exception):
                 raise status
             if status != 200:
@@ -71,6 +82,36 @@ class GeminiRetryTests(unittest.TestCase):
         line = wire["generationConfig"]["responseSchema"]["properties"]["tests"]["items"]["properties"]["line"]
         self.assertEqual(line["minimum"], 1)
         self.assertNotIn("exclusiveMinimum", line)
+
+    def test_testcase_schema_is_accepted_by_the_api_contract(self):
+        payload = {"tests": [{
+            "path": "quiz.py", "line": 1, "explanation": "Division truncates fractions",
+            "expected": "25.0", "contract_source": "pr_description",
+            "contract_excerpt": "1 of 4 means 25 percent", "framework": "unittest",
+            "test_path": "tests/test_gwen_percentage.py",
+            "test_code": "import quiz\nimport unittest\nclass QuizTests(unittest.TestCase):\n"
+                         "    def test_percentage(self):\n        self.assertEqual(quiz.percentage(1, 4), 25.0)\n",
+            "assumptions": [],
+        }], "limitations": []}
+        result, count = self.run_with_statuses(
+            [200], schema=testcase.TestcaseResult, payload=payload, reject_additional_properties=True,
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(len(result.tests), 1)
+        wire = json.loads(self.calls[0].content)["generationConfig"]["responseSchema"]
+        self.assertNotIn('"additionalProperties"', json.dumps(wire))
+        self.assertNotIn('"additional_properties"', json.dumps(wire))
+        array = wire["properties"]["tests"]
+        self.assertEqual(array.get("maxItems", array.get("max_items")), 3)
+        self.assertIn("path", wire["properties"]["tests"]["items"]["required"])
+
+    def test_api_schema_adapter_keeps_local_extra_field_validation(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            self.run_with_statuses(
+                [200], schema=testcase.TestcaseResult,
+                payload={"tests": [], "limitations": [], "status": "passed"},
+            )
 
     def test_transient_503_retries_and_recovers(self):
         result, count = self.run_with_statuses([503, 200])

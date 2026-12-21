@@ -332,7 +332,7 @@ def call_gemini_json(
                 temperature=0.2,
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
-                response_schema=schema,
+                response_schema=gemini_response_schema(schema),
             ),
         )
     except (httpx.TimeoutException, Httpx2Timeout) as exc:
@@ -355,6 +355,30 @@ def call_gemini_json(
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
     return schema.model_validate(data)
+
+
+def gemini_response_schema(schema: type[BaseModel]) -> dict[str, Any]:
+    """Project the local model onto responseSchema without its unsupported extras rule.
+
+    The Developer API rejects additional_properties, even when false. Keep the
+    original Pydantic model for strict validation after receiving the response.
+    """
+    result = schema.model_json_schema()
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        node.pop("additionalProperties", None)
+        for field in ("properties", "$defs", "definitions"):
+            for child in node.get(field, {}).values():
+                visit(child)
+        visit(node.get("items"))
+        for field in ("anyOf", "allOf", "oneOf", "prefixItems"):
+            for child in node.get(field, []):
+                visit(child)
+
+    visit(result)
+    return result
 
 
 def is_valid_inline_range(

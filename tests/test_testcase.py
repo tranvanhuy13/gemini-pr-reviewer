@@ -5,11 +5,13 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import requests
+import httpx
 from pydantic import ValidationError
 
 import app
 import testcase as tc
 import testcase_context as context
+import review
 
 SHA = "a" * 40
 PR = {"head": {"sha": SHA, "repo": {"id": 10, "full_name": "owner/repo"}},
@@ -123,21 +125,22 @@ class TestcaseIntegrationTests(unittest.TestCase):
         ) as model, patch.object(tc.requests, "post") as post:
             outcome = tc._run("owner/repo", 1, {}, "key", tc.DEFAULT_GEMINI_MODEL,
                               7, progress, time.monotonic() + 100)
-        return outcome, model, post
+        post.assert_not_called()
+        return outcome, model, progress
 
     def test_ci_and_source_are_sent_and_only_issue_comment_is_posted(self):
-        outcome, model, post = self.run_job()
+        outcome, model, progress = self.run_job()
         payload = json.loads(model.call_args.args[1])
         self.assertEqual(payload["source_context"], SOURCE)
         self.assertEqual(payload["artifact_context"], ARTIFACTS)
         self.assertEqual(outcome["test_count"], 1)
-        self.assertTrue(post.call_args.args[0].endswith("/issues/1/comments"))
-        self.assertNotIn("event", post.call_args.kwargs["json"])
+        progress.publish.assert_called_once()
+        self.assertIn("Test đề xuất", progress.publish.call_args.args[0])
 
     def test_commit_change_marks_output_stale(self):
-        outcome, _, post = self.run_job(stale=True)
+        outcome, _, progress = self.run_job(stale=True)
         self.assertTrue(outcome["stale"])
-        self.assertIn("stale", post.call_args.kwargs["json"]["body"])
+        self.assertIn("stale", progress.publish.call_args.args[0])
 
     def test_daily_quota_and_transient_errors_fallback(self):
         for error in (tc.DailyQuotaExceeded("quota"), tc.ModelUnavailable("model", "overloaded", 503)):
@@ -150,20 +153,128 @@ class TestcaseIntegrationTests(unittest.TestCase):
             self.run_job([tc.ModelUnavailable("model", "authentication_error", 401)])
 
     def test_empty_model_results_do_not_claim_no_bugs(self):
-        _, _, post = self.run_job([tc.TestcaseResult(limitations=["Missing fixture"])])
-        body = post.call_args.kwargs["json"]["body"]
+        _, _, progress = self.run_job([tc.TestcaseResult(limitations=["Missing fixture"])])
+        body = progress.publish.call_args.args[0]
         self.assertIn("Chưa đủ cơ sở", body)
         self.assertIn("Missing fixture", body)
 
-    def test_progress_cleanup_only_after_successful_result_post(self):
+    def test_failure_is_reported_by_runner_without_raising_to_webhook(self):
         progress = MagicMock()
         progress.__enter__.return_value = progress
+        progress.terminal_attempted = False
         with patch.object(tc, "ReviewProgress", return_value=progress), patch.object(
             tc, "_run", side_effect=requests.HTTPError("failed to post")
         ):
-            with self.assertRaises(requests.HTTPError):
-                tc.run_pr_testcase("owner/repo", 1, "token", "key")
+            outcome = tc.run_pr_testcase("owner/repo", 1, "token", "key")
+        self.assertEqual(outcome["reason"], "github_error")
+        progress.publish.assert_called_once()
         progress.finish.assert_not_called()
+
+
+class TestcaseLifecycleTests(unittest.TestCase):
+    def run_snapshot(self, error_status=None, model_payload=None, loading_missing=False, context_error=None):
+        original = review.genai.Client
+        self.wire_requests = []
+        self.final_outcome = None
+
+        def respond(request):
+            self.wire_requests.append(request)
+            wire_schema = json.loads(request.content)["generationConfig"]["responseSchema"]
+            # Enforce the real API rejection that SDK-only tests missed.
+            self.assertNotIn('"additional_properties"', json.dumps(wire_schema))
+            self.assertNotIn('"additionalProperties"', json.dumps(wire_schema))
+            if error_status:
+                return httpx.Response(error_status, json={"error": {
+                    "code": error_status, "status": "INVALID_ARGUMENT", "message": "Invalid response schema",
+                }})
+            content = model_payload if model_payload is not None else tc.TestcaseResult(tests=[proposal()]).model_dump_json()
+            return httpx.Response(200, json={"candidates": [{"content": {
+                "role": "model", "parts": [{"text": content}],
+            }, "finishReason": "STOP"}]})
+
+        def client(**kwargs):
+            kwargs["http_options"].httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return original(**kwargs)
+
+        real_run = tc.run_pr_testcase
+
+        def run(*args, **kwargs):
+            self.final_outcome = real_run(*args, **kwargs)
+            return self.final_outcome
+
+        posted = MagicMock(status_code=201)
+        posted.json.return_value = {"id": 99}
+        with patch.dict(app.github_app.os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            app.github_app, "_get_installation_token", return_value="token"
+        ), patch.object(app.github_app, "run_pr_testcase", side_effect=run), patch.object(
+            tc, "get_pr_info", return_value=PR, side_effect=context_error
+        ), patch.object(tc, "get_pr_files", return_value=[{
+            "filename": "pagination.py", "status": "added", "patch": "@@ -0,0 +1,2 @@\n+def paginate(size):\n+    return 10 / size",
+        }]), patch.object(tc, "get_source_context", return_value=SOURCE), patch.object(
+            tc, "get_artifact_context", return_value=ARTIFACTS
+        ), patch.object(review.genai, "Client", side_effect=client), patch(
+            "review_progress.requests.post", side_effect=[requests.HTTPError("No loading"), posted]
+            if loading_missing else None, return_value=posted
+        ) as post, patch("review_progress.requests.patch") as update, patch("review_progress.requests.delete") as delete:
+            update.return_value.status_code = 200
+            app.github_app._handle_testcase_job("owner/repo", 1, 10, 456)
+        return post, update, delete
+
+    def test_source_to_sdk_to_validation_to_one_result_comment(self):
+        post, update, delete = self.run_snapshot()
+        self.assertEqual(self.final_outcome["test_count"], 1)
+        self.assertEqual(self.final_outcome["status"], "testcase_generated")
+        self.assertEqual(len(self.wire_requests), 1)
+        post.assert_called_once()  # The loading comment becomes the result.
+        body = update.call_args.kwargs["json"]["body"]
+        self.assertIn("tests/test_gwen_zero.py", body)
+        self.assertIn("chưa chạy", body)
+        self.assertNotIn("gwen-loading.png", body)
+        self.assertTrue(update.call_args.args[0].endswith("/99"))
+        delete.assert_not_called()
+
+    def test_api_400_leaves_one_explanatory_error_comment(self):
+        post, update, delete = self.run_snapshot(error_status=400)
+        post.assert_called_once()
+        self.assertEqual(self.final_outcome["http_status"], 400)
+        self.assertEqual(len(self.wire_requests), 1)  # Schema errors must not switch models.
+        body = update.call_args.kwargs["json"]["body"]
+        self.assertIn("HTTP 400", body)
+        self.assertNotIn("gwen-loading.png", body)
+        self.assertNotIn("yêu cầu review", body)
+        delete.assert_not_called()
+
+    def test_invalid_model_json_leaves_one_error_and_no_partial_test(self):
+        post, update, _ = self.run_snapshot(model_payload="{broken")
+        post.assert_called_once()
+        self.assertEqual(self.final_outcome["reason"], "invalid_response")
+        self.assertIn("không đúng cấu trúc", update.call_args.kwargs["json"]["body"])
+
+    def test_extra_fields_are_still_rejected_after_wire_schema_projection(self):
+        post, update, _ = self.run_snapshot(model_payload='{"tests": [], "limitations": [], "status": "passed"}')
+        post.assert_called_once()
+        self.assertEqual(self.final_outcome["reason"], "invalid_response")
+        self.assertNotIn('"status": "passed"', update.call_args.kwargs["json"]["body"])
+
+    def test_missing_loading_uses_one_successful_result_post(self):
+        post, update, _ = self.run_snapshot(loading_missing=True)
+        self.assertEqual(post.call_count, 2)  # First attempt failed; only the result was created.
+        self.assertEqual(self.final_outcome["test_count"], 1)
+        self.assertIn("tests/test_gwen_zero.py", post.call_args.kwargs["json"]["body"])
+        update.assert_not_called()
+
+    def test_budget_exhaustion_updates_one_comment_without_a_model_call(self):
+        post, update, _ = self.run_snapshot(context_error=tc.ReviewBudgetExceeded())
+        post.assert_called_once()
+        self.assertEqual(self.final_outcome["status"], "budget_exhausted")
+        self.assertEqual(self.wire_requests, [])
+        self.assertIn("hết thời gian", update.call_args.kwargs["json"]["body"])
+
+    def test_no_candidates_still_updates_only_one_result_comment(self):
+        post, update, _ = self.run_snapshot(model_payload='{"tests": [], "limitations": ["Missing contract"]}')
+        post.assert_called_once()
+        self.assertEqual(self.final_outcome["test_count"], 0)
+        self.assertIn("Missing contract", update.call_args.kwargs["json"]["body"])
 
 
 class SourceContextTests(unittest.TestCase):
