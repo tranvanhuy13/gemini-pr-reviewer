@@ -13,11 +13,12 @@ ANIMATION_URL = (
 
 
 class ReviewProgress:
-    def __init__(self, repo, pr_number, headers, model, request_comment_id=None):
+    def __init__(self, repo, pr_number, headers, model, request_comment_id=None, task="review"):
         self.repo = repo
         self.pr_number = pr_number
         self.headers = headers
         self.model = model
+        self.task = task
         self.request_comment_id = request_comment_id
         self.comment_id = None
         self.status_comment_ids = set()
@@ -26,7 +27,7 @@ class ReviewProgress:
     def _body(self, message, loading=False):
         body = "### 🤖 Gwen\n\n"
         if self.request_comment_id:
-            body += (f"[Yêu cầu review](https://github.com/{self.repo}/pull/{self.pr_number}"
+            body += (f"[Yêu cầu {self.task}](https://github.com/{self.repo}/pull/{self.pr_number}"
                      f"#issuecomment-{self.request_comment_id})\n\n")
         if loading:
             # GitHub adds a muted background when both dimensions are supplied.
@@ -104,11 +105,11 @@ class ReviewProgress:
 
     def finish(self, result):
         status = result.get("status")
-        if status == "reviewed":
+        if status in ("reviewed", "testcase_generated"):
             self._cleanup_after_review()
             if self.comment_id is None:
                 return
-            message = (f"✅ **Review hoàn tất** bằng `{result.get('model', self.model)}`. "
+            message = (f"✅ **{self.task.capitalize()} hoàn tất** bằng `{result.get('model', self.model)}`. "
                        f"[Xem kết quả](https://github.com/{self.repo}/pull/{self.pr_number}).")
         elif status == "daily_quota_exhausted":
             message = "⏸️ **Đã dừng:** tất cả model đã hết quota ngày. Chưa có review mới."
@@ -126,5 +127,5 @@ class ReviewProgress:
 
     def __exit__(self, exc_type, exc, traceback):
         if exc_type is not None:
-            self._update("❌ **Review gặp lỗi và đã dừng.** Kiểm tra comment trạng thái hoặc log trước khi thử lại.")
+            self._update(f"❌ **{self.task.capitalize()} gặp lỗi và đã dừng.** Kiểm tra comment trạng thái hoặc log trước khi thử lại.")
         return False

@@ -10,6 +10,7 @@ import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 
 from review import DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
+from testcase import run_pr_testcase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
@@ -18,6 +19,9 @@ app = FastAPI(title="Gwen", version="1.1.0")
 
 REVIEW_COMMAND = re.compile(
     r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:review|rv)(?![\w-])", re.IGNORECASE,
+)
+TESTCASE_COMMAND = re.compile(
+    r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:testcase|test|tc)(?![\w-])", re.IGNORECASE,
 )
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
 ALLOWED_USERS = {
@@ -122,6 +126,27 @@ def health() -> dict[str, str]:
     return {"status": "ok", "model": GEMINI_MODEL}
 
 
+def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=None):
+    token = None
+    try:
+        api_key = os.environ.get("GEMINI_API_KEY", "")
+        token = _get_installation_token(installation_id)
+        if not api_key:
+            raise ValueError("Thiếu GEMINI_API_KEY")
+        run_pr_testcase(repo, pr_number, token, api_key, GEMINI_MODEL, request_comment_id)
+    except Exception:
+        logger.exception("Lỗi testcase %s#%s", repo, pr_number)
+        if token:
+            try:
+                post_status_comment(
+                    repo, pr_number, github_headers(token),
+                    "Không thể hoàn tất testcase. Chưa xác nhận có kết quả mới; "
+                    "hãy kiểm tra PR trước khi gọi lại bằng `@gwen tc`.", request_comment_id,
+                )
+            except Exception:
+                logger.exception("Không thể đăng trạng thái testcase")
+
+
 @app.post("/webhook", status_code=202)
 async def webhook(
     request: Request,
@@ -152,7 +177,9 @@ async def webhook(
         return {"status": "ignored", "reason": f"unauthorized_sender={sender_login}"}
 
     comment_body = (data.get("comment") or {}).get("body") or ""
-    if not REVIEW_COMMAND.search(comment_body):
+    review_match = REVIEW_COMMAND.search(comment_body)
+    testcase_match = TESTCASE_COMMAND.search(comment_body)
+    if not review_match and not testcase_match:
         return {"status": "ignored", "reason": "no_trigger"}
 
     repo = (data.get("repository") or {}).get("full_name")
@@ -165,6 +192,9 @@ async def webhook(
     comment_id = (data.get("comment") or {}).get("id")
     comment_id = comment_id if isinstance(comment_id, int) else None
     background_tasks.add_task(
-        _handle_review_job, repo, int(pr_number), int(installation_id), comment_id,
+        # One job per comment: the first recognized command selects the mode.
+        (_handle_testcase_job if testcase_match and (
+            not review_match or testcase_match.start() < review_match.start()
+        ) else _handle_review_job), repo, int(pr_number), int(installation_id), comment_id,
     )
     return {"status": "queued", "repo": repo, "pr_number": str(pr_number)}

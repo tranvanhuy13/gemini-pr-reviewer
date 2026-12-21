@@ -26,6 +26,11 @@ def api_response(payload):
 
 
 class ArtifactContextTests(unittest.TestCase):
+    def test_machine_summary_precedes_verbose_logs(self):
+        data = archive_bytes({"a-verbose.log": "x" * 1000, "00-summary.json": '{"checks": []}'})
+        text = context.read_artifact_zip(data, 60)
+        self.assertIn('"checks": []', text)
+
     def setUp(self):
         self.pr = {"head": {"sha": "current", "repo": {"id": 10}}}
         self.run = {"id": 123, "head_sha": "current", "head_repository": {"id": 10},

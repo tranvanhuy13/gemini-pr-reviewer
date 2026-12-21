@@ -5,6 +5,7 @@ import json
 import time
 import zipfile
 from pathlib import PurePosixPath
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
 import requests
@@ -15,11 +16,20 @@ MAX_CONTEXT_CHARS = 16_000
 TEXT_SUFFIXES = {".txt", ".md", ".log", ".json", ".xml", ".csv", ".yaml", ".yml", ".html", ".sarif"}
 
 
+class ArtifactContext(TypedDict):
+    reports: list[dict[str, Any]]
+    notes: list[str]
+
+
 def read_artifact_zip(content: bytes, budget: int) -> str:
     """Read UTF-8 reports in memory; never extract or execute artifact files."""
-    chunks = []
+    chunks: list[str] = []
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        for info in archive.infolist()[:30]:
+        # Prefer the compact machine summary over verbose logs in the same ZIP.
+        entries = sorted(archive.infolist(), key=lambda item: (
+            not item.filename.endswith("00-summary.json"), item.filename,
+        ))
+        for info in entries[:30]:
             path = PurePosixPath(info.filename.replace("\\", "/"))
             if (info.is_dir() or path.is_absolute() or ".." in path.parts
                     or path.suffix.lower() not in TEXT_SUFFIXES
@@ -76,9 +86,9 @@ def download_artifact(repo: str, artifact_id: int, headers: dict, timeout: float
     return bytes(data)
 
 
-def get_artifact_context(repo: str, pr_info: dict, headers: dict) -> dict:
+def get_artifact_context(repo: str, pr_info: dict, headers: dict) -> ArtifactContext:
     """Inspect a bounded set of runs for this exact head SHA; degrade gracefully."""
-    result = {"reports": [], "notes": []}
+    result: ArtifactContext = {"reports": [], "notes": []}
     head = pr_info["head"]
     deadline = time.monotonic() + 20
 
@@ -109,7 +119,9 @@ def get_artifact_context(repo: str, pr_info: dict, headers: dict) -> dict:
                 headers=headers, params={"per_page": 10}, timeout=timeout(),
             )
             response.raise_for_status()
-            for artifact in response.json().get("artifacts", [])[:10]:
+            artifacts = response.json().get("artifacts", [])[:10]
+            artifacts.sort(key=lambda item: item.get("name") != "gwen-ci-context")
+            for artifact in artifacts:
                 if inspected >= 3 or used >= 12_000:
                     break
                 if artifact.get("expired") or artifact.get("size_in_bytes", 0) > MAX_ARCHIVE_BYTES:

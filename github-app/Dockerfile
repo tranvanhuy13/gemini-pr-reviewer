@@ -9,6 +9,8 @@ COPY github-app/app.py .
 COPY .github/scripts/review.py .
 COPY .github/scripts/review_context.py .
 COPY .github/scripts/review_progress.py .
+COPY .github/scripts/testcase.py .
+COPY .github/scripts/testcase_context.py .
 
 ENV PORT=8080
 EXPOSE 8080
