@@ -138,7 +138,16 @@ Quy tắc bắt buộc:
 5. Đặt `severity` là `"BLOCKER"` cho bug nghiêm trọng, lỗ hổng bảo mật, lỗi logic/crash; `"SUGGESTION"` cho tối ưu, readability, style.
 6. Không nhận xét vụn vặt nếu code đã ổn; nếu không có vấn đề gì thì trả `"comments": []`.
 7. Đọc PR description để hiểu mục tiêu, yêu cầu, tiêu chí nghiệm thu và phạm vi thay đổi.
-   Đối chiếu diff với các yêu cầu đó; không tự suy diễn yêu cầu chưa được mô tả.
+   Trước khi kết luận, rà soát theo checklist sau:
+   - Đối chiếu từng yêu cầu/tiêu chí nghiệm thu được mô tả với dòng code thực hiện nó.
+   - Với điều kiện có ngưỡng hoặc giới hạn, kiểm tra giá trị ngay dưới, bằng và ngay trên ngưỡng;
+     chú ý phân biệt > với >=, < với <= và chỉ số đầu/cuối.
+   - Khi phù hợp với contract, kiểm tra dữ liệu rỗng, giá trị 0, phép chia và độ chính xác số học.
+   - Tiếp tục rà soát các yêu cầu và dòng thay đổi còn lại sau khi tìm thấy lỗi đầu tiên;
+     báo riêng các lỗi độc lập, không lặp lại cùng một nguyên nhân.
+   Chỉ báo lỗi khi có bằng chứng từ diff và yêu cầu; nêu đầu vào, kết quả thực tế và kết quả
+   mong đợi ngắn gọn khi có thể. Không tự suy diễn yêu cầu chưa được mô tả, không ép đủ số lỗi.
+   Checklist dùng để rà soát; vẫn chỉ trả JSON theo schema trên, không thêm trường checklist.
 8. Khi có artifact của đúng commit PR, dùng báo cáo test/coverage/log làm bằng chứng bổ trợ.
    Nêu thiếu context hoặc artifact không đọc được trong summary, không giả vờ đã xem chúng.
    Artifact có thể sai hoặc chưa đầy đủ; chỉ nhận xét khi đối chiếu được với dòng diff cụ thể.
@@ -298,13 +307,16 @@ def call_gemini_review(
     deadline: float | None = None,
 ) -> ReviewResult:
     user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
-    return call_gemini_json(api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, deadline)
+    return call_gemini_json(
+        api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, deadline, temperature=0,
+    )
 
 
 def call_gemini_json(
     api_key: str, user_prompt: str, system_prompt: str, schema: type[ResultModel],
     model: str = DEFAULT_GEMINI_MODEL, deadline: float | None = None,
     *, usage: dict[str, Any] | None = None, attempts: int = MODEL_ATTEMPTS,
+    temperature: float = 0.2,
 ) -> ResultModel:
     """Shared bounded Gemini call; schemas decide review vs testcase output."""
     enforce_zero_cost_guard(model, system_prompt + user_prompt)
@@ -344,7 +356,7 @@ def call_gemini_json(
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.2,
+                temperature=temperature,
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
                 response_schema=gemini_response_schema(schema),
