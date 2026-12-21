@@ -26,9 +26,21 @@ Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hi�
 - Đọc diff và đăng **Pull Request Review** với tiêu đề **Gemini Code Review**.
 - Tóm tắt kết quả, thêm nhận xét inline theo dòng/hunk và phân loại `BLOCKER` hoặc `SUGGESTION`.
 - Dùng khối `suggestion` để GitHub hiển thị **Suggested change / Commit suggestions** khi có đề xuất phù hợp.
-- Gửi `REQUEST_CHANGES` khi có `BLOCKER`; gửi `COMMENT` khi chỉ có `SUGGESTION`.
-- Khi không có nhận xét nào, gửi `APPROVE` kèm phần **Approve — Sẵn sàng để merge**, với điều kiện CI và các quy tắc bảo vệ nhánh được đáp ứng.
+- Gửi `REQUEST_CHANGES` khi có `BLOCKER`.
+- Khi không có `BLOCKER` (kể cả khi chỉ có `SUGGESTION`), gửi Pull Request Review với `event: APPROVE`, tương ứng lựa chọn **Approve** trong **Finish your review** của GitHub. Các gợi ý vẫn được giữ trong review; phần **Approve — Sẵn sàng để merge** nhắc điều kiện CI và bảo vệ nhánh.
 - Ghi model thực tế đã dùng trong kết quả. Khi Gemini lỗi, bot báo trạng thái thay vì tạo review giả.
+
+### Trạng thái duyệt PR
+
+| Kết quả review | Trạng thái gửi lên GitHub |
+| --- | --- |
+| Không có nhận xét | **Approve** (`APPROVE`) |
+| Chỉ có `SUGGESTION` | **Approve** (`APPROVE`), kèm các gợi ý sửa code |
+| Có ít nhất một `BLOCKER` | **Request changes** (`REQUEST_CHANGES`) |
+
+Bot gửi trạng thái qua API Pull Request Reviews cho đúng head commit đã review. Đây là lựa chọn **Approve** trong hộp **Finish your review**, không chỉ là chữ “Approve” trong nội dung comment. Nếu GitHub từ chối vị trí nhận xét inline, bot chuyển nhận xét vào phần tổng kết và giữ nguyên trạng thái duyệt.
+
+Approve không tự merge PR hoặc bỏ qua CI và quy tắc bảo vệ nhánh. Review cần được gửi bằng tài khoản GitHub App của bot; tác giả PR không thể tự approve PR của mình.
 
 ### Đọc context của PR và báo cáo CI
 
