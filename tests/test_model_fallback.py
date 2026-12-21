@@ -34,11 +34,12 @@ class DailyQuotaDetectionTests(unittest.TestCase):
 class ModelFallbackTests(unittest.TestCase):
     def setUp(self):
         patches = {
-            "get_pr_info": {"head": {"sha": "abc"}, "title": "Test"},
+            "get_pr_info": {"head": {"sha": "abc"}, "title": "Test", "body": "Acceptance criteria"},
             "get_pr_files": [],
             "build_diff_payload": ("+ changed", {}),
             "post_review": {"event": "COMMENT"},
             "post_status_comment": None,
+            "get_artifact_context": {"reports": [], "notes": []},
         }
         self.mocks = {}
         for name, result in patches.items():
@@ -112,6 +113,18 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual([item.kwargs["model"] for item in call.call_args_list], [
             "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-hydrogen",
         ])
+
+    def test_context_is_collected_once_and_reused_on_fallback(self):
+        context = {"reports": [{"text": "A failing test"}], "notes": []}
+        self.mocks["get_artifact_context"].return_value = context
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.DailyQuotaExceeded(), review.ReviewResult(summary="OK"),
+        ]) as call:
+            self.run_review()
+        self.mocks["get_artifact_context"].assert_called_once()
+        for attempt in call.call_args_list:
+            self.assertEqual(attempt.kwargs["pr_body"], "Acceptance criteria")
+            self.assertEqual(attempt.kwargs["artifact_context"], context)
 
 
 class StatusCommentTests(unittest.TestCase):

@@ -3,6 +3,32 @@
 Bot review PR bằng Gemini. Lệnh gọi: **`@huy-reviewer review`**.
 Lệnh cũ `@gemini-bot review` vẫn được hỗ trợ.
 
+## Context: description và PR artifacts
+
+Bot luôn đọc title/description của PR để đối chiếu mục tiêu, yêu cầu và tiêu chí
+nghiệm thu với diff. Khi có, bot bổ sung báo cáo text trong GitHub Actions
+artifacts của **đúng head commit và head repository** của PR: kết quả test,
+coverage, log, JSON/XML/SARIF, Markdown, CSV, YAML hoặc HTML dạng văn bản.
+Nếu muốn bot thấy báo cáo mới, đợi workflow upload artifact xong rồi gọi review.
+
+Giới hạn mỗi yêu cầu: xét tối đa 5 workflow run đã hoàn tất, 10 artifact/run,
+tải tối đa 3 artifact (2 MB/file ZIP); đọc tối đa 30 mục/ZIP và 100 KB/file text,
+gom tối đa khoảng 12.000 ký tự báo cáo. Artifact được đọc trong bộ nhớ, không
+giải nén ra ổ đĩa hoặc thực thi. Bỏ qua đường dẫn không hợp lệ, file nhị phân,
+file quá lớn, ZIP mã hóa và artifact hết hạn. Chỉ tải qua API GitHub cùng URL
+HTTPS do API cấp; token GitHub không được gửi tới storage download.
+
+Description được giới hạn 12.000 ký tự. Title, description, artifact và diff
+được đóng gói thành dữ liệu JSON; hướng dẫn hệ thống yêu cầu bỏ qua mọi chỉ
+dẫn nhúng trong dữ liệu. Ngân sách input tính cả system prompt và context;
+diff có thể được rút ngắn khi cần. Review cho biết số artifact đã đọc và hạn
+chế context. Thiếu quyền, không có artifact hoặc lỗi tải không chặn review diff.
+
+GitHub App cần thêm quyền repository **Actions: Read-only**, và installation
+cần chấp nhận quyền mới. Workflow đi kèm đã khai báo `actions: read`.
+Chức năng này đọc Actions artifacts dạng text, chưa phân tích ảnh, PDF hay
+file đính kèm từ URL trong description; không tự truy cập URL ngoài GitHub.
+
 ## Ưu tiên model và phản hồi tình trạng
 
 Mỗi yêu cầu bắt đầu lại từ model cấu hình trong `GEMINI_MODEL` (đặt là

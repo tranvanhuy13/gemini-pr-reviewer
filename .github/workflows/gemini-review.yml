@@ -5,6 +5,7 @@ on:
     types: [created]
 
 permissions:
+  actions: read
   pull-requests: write
   contents: read
   issues: write
