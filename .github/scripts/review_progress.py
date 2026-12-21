@@ -32,7 +32,7 @@ class ReviewProgress:
         if loading:
             # GitHub adds a muted background when both dimensions are supplied.
             # Width alone preserves the APNG's transparency and natural ratio.
-            body += (f'<img src="{ANIMATION_URL}" alt="Gwen đang chạy, chờ kết quả review" '
+            body += (f'<img src="{ANIMATION_URL}" alt="Gwen đang chạy, chờ kết quả {self.task}" '
                      'width="192">\n\n')
             body += "**Đang tải… đang chờ Gemini phản hồi.**\n\n"
         body += message
@@ -112,12 +112,12 @@ class ReviewProgress:
             message = (f"✅ **{self.task.capitalize()} hoàn tất** bằng `{result.get('model', self.model)}`. "
                        f"[Xem kết quả](https://github.com/{self.repo}/pull/{self.pr_number}).")
         elif status == "daily_quota_exhausted":
-            message = "⏸️ **Đã dừng:** tất cả model đã hết quota ngày. Chưa có review mới."
+            message = f"⏸️ **Đã dừng:** tất cả model đã hết quota ngày. Chưa có kết quả {self.task} mới."
         elif status == "unavailable":
             message = (f"⚠️ **Model `{result.get('model', self.model)}` chưa khả dụng.** "
                        "Đã dừng chờ; xem comment tình trạng model để biết chi tiết.")
         elif status == "skipped":
-            message = "ℹ️ **Không có diff phù hợp để review.** Tác vụ đã kết thúc."
+            message = f"ℹ️ **Không có diff phù hợp cho {self.task}.** Tác vụ đã kết thúc."
         elif status == "budget_exhausted":
             message = ("⏱️ **Đã dừng vì hết thời gian xử lý cho phép.** "
                        "Không tiếp tục chuyển model. Kiểm tra kết quả trên PR trước khi gọi lại.")

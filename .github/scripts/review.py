@@ -465,11 +465,16 @@ def post_status_comment(
     message: str,
     request_comment_id: int | None = None,
     deadline=None,
+    *,
+    task: Literal["review", "testcase", "command"] = "review",
 ) -> int | None:
-    body = "### 🤖 Gwen — trạng thái model\n\n"
+    title = {"review": "trạng thái model", "testcase": "trạng thái testcase",
+             "command": "hướng dẫn lệnh"}[task]
+    label = "yêu cầu" if task == "command" else f"yêu cầu {task}"
+    body = f"### 🤖 Gwen — {title}\n\n"
     if request_comment_id:
         body += (
-            f"Trả lời [yêu cầu review](https://github.com/{repo}/pull/{pr_number}"
+            f"Trả lời [{label}](https://github.com/{repo}/pull/{pr_number}"
             f"#issuecomment-{request_comment_id}).\n\n"
         )
     resp = requests.post(

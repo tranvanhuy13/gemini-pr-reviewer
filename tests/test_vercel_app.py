@@ -64,17 +64,60 @@ class VercelAppTests(unittest.TestCase):
 
     def test_old_and_partial_commands_are_ignored(self):
         for command in (
-            "@huy-reviewer review", "@gemini-bot review", "@gwen", "@gw",
-            "@gwen reviews", "@gw reviewer", "@gwen rv123", "@gw review-more",
+            "@huy-reviewer review", "@gemini-bot review",
             "someone@gwen review", "@@gw review", "@gwen-review rv",
-            "@gwenreview", "@gw\nreview", "review", "",
-            "@gw tcs", "@gwen testcase-more", "@gw tc123", "@gwen\ntc", "@@gw tc",
-            "@gwen tests", "@gw testing", "@gw test-more", "@gw test123", "someone@gwen test",
+            "@gwenreview", "review", "", "@@gw tc", "someone@gwen test",
         ):
             with self.subTest(command=command):
                 with patch.object(entrypoint.github_app, "_handle_review_job") as job:
                     response = self.post_event("issue_comment", self.review_payload(command))
                 self.assertEqual(response.json()["reason"], "no_trigger")
+                job.assert_not_called()
+
+    def test_invalid_bot_commands_queue_help_instead_of_model_jobs(self):
+        for command in ("@gw", "@gwen", "@gw typo", "@gwen reviews", "@gw reviewer",
+                        "@gwen rv123", "@gw review-more", "@gw\nreview", "@gw tcs",
+                        "@gwen testcase-more", "@gw tc123", "@gwen\ntc", "@gwen tests",
+                        "@gw testing", "@gw test-more", "@gw test123", "Nhờ @GW help"):
+            with self.subTest(command=command), patch.object(
+                entrypoint.github_app, "_handle_invalid_command_job"
+            ) as help_job, patch.object(entrypoint.github_app, "_handle_review_job") as review_job, patch.object(
+                entrypoint.github_app, "_handle_testcase_job"
+            ) as testcase_job:
+                response = self.post_event("issue_comment", self.review_payload(command))
+                self.assertEqual(response.json()["reason"], "invalid_command")
+                help_job.assert_called_once_with("tranvanhuy13/gemini-pr-reviewer", 1, 123, 456)
+                review_job.assert_not_called()
+                testcase_job.assert_not_called()
+
+    def test_invalid_command_posts_help_without_gemini(self):
+        with patch.object(entrypoint.github_app, "_get_installation_token", return_value="token"), patch(
+            "review.requests.post"
+        ) as post, patch.object(entrypoint.github_app, "run_pr_review") as review_job, patch.object(
+            entrypoint.github_app, "run_pr_testcase"
+        ) as testcase_job:
+            response = self.post_event("issue_comment", self.review_payload("@gw invalid"))
+        self.assertEqual(response.json()["reason"], "invalid_command")
+        post.assert_called_once()
+        body = post.call_args.kwargs["json"]["body"]
+        self.assertIn("Không tìm thấy lệnh hợp lệ", body)
+        self.assertIn("#issuecomment-456", body)
+        self.assertIn("`@gw rv`", body)
+        self.assertIn("`@gw tc`", body)
+        self.assertIn("`@gwen`", body)
+        self.assertNotIn("yêu cầu review", body)
+        review_job.assert_not_called()
+        testcase_job.assert_not_called()
+
+    def test_invalid_command_keeps_sender_and_event_guards(self):
+        for override in ({"sender": {"login": "other", "type": "User"}},
+                         {"sender": {"login": "tranvanhuy13", "type": "Bot"}},
+                         {"action": "edited"}, {"issue": {"number": 1}}):
+            with self.subTest(override=override), patch.object(
+                entrypoint.github_app, "_handle_invalid_command_job"
+            ) as job:
+                response = self.post_event("issue_comment", {**self.review_payload("@gw bad"), **override})
+                self.assertEqual(response.json()["status"], "ignored")
                 job.assert_not_called()
 
     def test_testcase_aliases_dispatch_separately(self):

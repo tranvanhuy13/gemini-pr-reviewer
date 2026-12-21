@@ -41,6 +41,18 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertNotIn("height", images[0])
         self.assertNotIn("style", images[0])
 
+    def test_testcase_loading_and_terminal_states_use_testcase_label(self):
+        progress = ReviewProgress("owner/repo", 1, {}, "model", 456, task="testcase")
+        body = progress._body("Waiting", loading=True)
+        self.assertIn("Yêu cầu testcase", body)
+        self.assertIn("chờ kết quả testcase", body)
+        self.assertNotIn("Yêu cầu review", body)
+        self.assertNotIn("kết quả review", body)
+        for status in ("skipped", "daily_quota_exhausted"):
+            with self.subTest(status=status), progress:
+                progress.finish({"status": status})
+            self.assertNotIn("review", self.update.call_args.kwargs["json"]["body"])
+
     def test_one_comment_created_then_updated_without_new_comments(self):
         with self.progress() as progress:
             progress.phase("Reading artifacts")
