@@ -4,22 +4,50 @@ Gwen là bot review Pull Request trên GitHub bằng Gemini API. Bot đọc diff
 
 ## Gọi Gwen
 
-Comment một trong bốn lệnh sau trên PR:
+Comment lệnh review hoặc sinh testcase trên PR:
 
 ```text
 @gwen review
 @gwen rv
 @gw review
 @gw rv
+@gwen testcase
+@gwen tc
+@gw testcase
+@gw tc
+@gwen test
+@gw test
 ```
 
-`@gwen` và `@gw` là hai alias gọi cùng một bot; `rv` và `review` đều bắt đầu review. Giữa alias và lệnh có ít nhất một dấu cách hoặc tab, trên cùng dòng. Không phân biệt chữ hoa/thường; có thể viết thêm lời nhắn, ví dụ `Nhờ @gwen review PR này.`
+`@gwen` và `@gw` là hai alias gọi cùng một bot; `rv` và `review` bắt đầu review, `testcase`, `tc` và `test` sinh test đề xuất với cùng chức năng. Giữa alias và lệnh có ít nhất một dấu cách hoặc tab, trên cùng dòng. Không phân biệt chữ hoa/thường; có thể viết thêm lời nhắn, ví dụ `Nhờ @gwen tc PR này.` Nếu có nhiều lệnh trong một comment, chỉ lệnh hợp lệ đầu tiên được xử lý.
 
 Bot chỉ xử lý comment **mới tạo** trên PR từ người dùng trong `ALLOWED_USERS`. Chỉnh sửa comment cũ không kích hoạt lại review. Comment từ tài khoản bot bị bỏ qua. Hai lệnh cũ đã được loại bỏ; biến `TRIGGER_KEYWORD` không còn được sử dụng.
 
 Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hiển thị và tài khoản đăng review vẫn do GitHub App quản lý; cấu hình trong repo không tự đổi tên App hoặc tạo hai tài khoản GitHub.
 
 ## Tính năng
+
+### Sinh testcase tái hiện lỗi hành vi
+
+Gọi `@gw tc` hoặc một alias tương ứng để Gwen phân tích diff Python, đọc source và test hiện có tại đúng head repository/SHA, rồi đề xuất tối đa 3 test dùng pytest hoặc unittest. Lệnh này đăng comment riêng, không tạo Pull Request Review, không approve/request changes và không commit hoặc sửa file trong PR.
+
+Mỗi đề xuất gồm vị trí nghi lỗi, kỳ vọng, đoạn trích nguồn contract từ description/file đã đọc, nội dung test, đường dẫn lưu và lệnh chạy. Gwen kiểm tra schema, cú pháp Python, import khớp source đã đọc và vị trí finding trong diff. Thiếu contract, source hoặc fixture thì nêu giới hạn; không tự đặt yêu cầu để làm code thất bại.
+
+**Test đề xuất — chưa chạy:** bot không thực thi code PR hoặc test mới trên server. Kiểm tra cấu trúc không xác nhận test gọi đúng hành vi, contract đúng hay test sẽ thất bại. Người review cần kiểm tra nội dung rồi chạy trong môi trường phù hợp. Test pass không chứng minh code đúng trong mọi trường hợp.
+
+Trước khi đăng kết quả, bot đọc lại head. Nếu PR đã đổi commit, comment ghi **stale**, giữ SHA cũ và hướng dẫn gọi lại. Đây là kiểm tra tại thời điểm công bố, không khóa PR khỏi cập nhật tiếp theo.
+
+Source context có giới hạn: tối đa 20 file, 100 KB/file, tổng 60.000 ký tự và 25 giây; đọc file Python thay đổi, một số cấu hình/README, test trực tiếp trong `tests/` và import cục bộ đơn giản. Chưa hỗ trợ mọi cấu trúc package, fixture lồng nhau hoặc ngôn ngữ khác. Test sinh ra tối đa 10.000 ký tự/test; context/diff có thể bị rút gọn theo ngân sách.
+
+### Tiền xử lý bằng CI
+
+Workflow [Python checks](.github/workflows/ci.yml) chạy trên PR và khi push `main`: Ruff kiểm tra lỗi cú pháp/tên chưa định nghĩa, mypy kiểm tra kiểu trong backend/module, rồi chạy toàn bộ unittest hiện có. Cấu hình nằm trong `pyproject.toml`; dependency phát triển nằm trong `requirements-dev.txt`. Chưa bật kiểm tra format toàn repo.
+
+CI checkout đúng head SHA, dùng token chỉ đọc, không giữ credential trong checkout và không cấp secret ứng dụng cho test. Workflow vẫn upload artifact `gwen-ci-context` khi bước kiểm tra thất bại. `00-summary.json` chứa SHA/repository, trạng thái từng công cụ và finding có `tool`, `rule_id`, `path`, `line`, `message`, `head_sha`; log có giới hạn kích thước, artifact lưu 7 ngày. Lỗi cài dependencies trước khi chạy checks có thể khiến chưa có báo cáo.
+
+Lệnh testcase dùng báo cáo CI của đúng commit để tránh đề xuất lại lỗi lint/type/test đã báo và tập trung vào hành vi còn thiếu test. Đây là hướng dẫn cho model, không phải bộ khử trùng lặp tuyệt đối. Báo cáo có thể bị rút gọn; thiếu artifact hoặc thiếu quyền Actions thì bot nêu giới hạn và dùng context còn lại. Check pass, check fail và chưa kiểm tra là các trạng thái riêng; CI pass không xác nhận test mới đã chạy.
+
+Với repo khác cài Gwen, cần workflow tương ứng xuất artifact text/JSON của chính repo đó; workflow trong repo này không tự được cài sang repo đích. Đợi CI hoàn tất rồi gọi `@gwen tc` để dùng báo cáo mới.
 
 ### Review và đề xuất sửa code
 
@@ -136,6 +164,15 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests
 ```
 
+Chạy đầy đủ kiểm tra như CI:
+
+```sh
+python -m pip install -r requirements-dev.txt
+python scripts/run_ci_checks.py
+```
+
+Script chạy cả ba công cụ kể cả khi một check thất bại, trả exit code khác 0 nếu có check lỗi và ghi báo cáo vào `ci-reports/` (không commit). Có thể đặt `CI_HEAD_SHA`/`CI_HEAD_REPOSITORY`; nếu không đặt SHA thì dùng `git rev-parse HEAD`.
+
 Cấu trúc chính:
 
 ```text
@@ -145,6 +182,10 @@ github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và g�
 .github/scripts/review.py       Gemini, fallback, tạo review và suggestions
 .github/scripts/review_context.py   Context PR và Actions artifacts
 .github/scripts/review_progress.py  Comment tiến trình và cleanup
+.github/scripts/testcase.py      Schema, sinh/validate test đề xuất và comment kết quả
+.github/scripts/testcase_context.py  Đọc source/test đúng head SHA, không thực thi
+.github/workflows/ci.yml         Ruff, mypy, unittest và upload báo cáo
+scripts/run_ci_checks.py         Chạy checks và xuất JSON/log cho Gwen
 assets/                         APNG loading và GIF nguồn
 tests/                          Kiểm thử webhook và luồng review
 ```

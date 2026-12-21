@@ -3,7 +3,7 @@ import os
 import re
 import sys
 import time
-from typing import Literal
+from typing import Any, Literal, Mapping, TypeVar
 
 import httpx
 import requests
@@ -15,7 +15,8 @@ from review_context import get_artifact_context
 from review_progress import ReviewProgress
 
 try:
-    from httpx2 import TimeoutException as Httpx2Timeout
+    import httpx2
+    Httpx2Timeout: type[Exception] = httpx2.TimeoutException
 except ImportError:
     Httpx2Timeout = httpx.TimeoutException
 
@@ -32,6 +33,7 @@ DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 MAX_DIFF_CHARS = 120_000
 MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
+ResultModel = TypeVar("ResultModel", bound=BaseModel)
 REVIEW_BUDGET_SECONDS = 210
 MODEL_ATTEMPTS = 2
 MODEL_TIMEOUT_MS = 15_000
@@ -263,9 +265,9 @@ def normalize_suggestion_block(body: str) -> str:
 
 
 def build_review_prompt(
-    pr_title: str, pr_body: str, diff_text: str, artifact_context: dict | None = None,
+    pr_title: str, pr_body: str, diff_text: str, artifact_context: Mapping[str, Any] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "pr_title": pr_title[:1_000],
         "pr_description": pr_body[:12_000] or "(Không có mô tả)",
         "description_truncated": len(pr_body) > 12_000,
@@ -288,11 +290,19 @@ def call_gemini_review(
     pr_body: str,
     diff_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
-    artifact_context: dict | None = None,
+    artifact_context: Mapping[str, Any] | None = None,
     deadline: float | None = None,
 ) -> ReviewResult:
     user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
-    enforce_zero_cost_guard(model, SYSTEM_PROMPT + user_prompt)
+    return call_gemini_json(api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, deadline)
+
+
+def call_gemini_json(
+    api_key: str, user_prompt: str, system_prompt: str, schema: type[ResultModel],
+    model: str = DEFAULT_GEMINI_MODEL, deadline: float | None = None,
+) -> ResultModel:
+    """Shared bounded Gemini call; schemas decide review vs testcase output."""
+    enforce_zero_cost_guard(model, system_prompt + user_prompt)
 
     timeout_ms = MODEL_TIMEOUT_MS
     if deadline is not None:
@@ -318,11 +328,11 @@ def call_gemini_review(
             model=model,
             contents=user_prompt,
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
+                system_instruction=system_prompt,
                 temperature=0.2,
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
-                response_schema=ReviewResult,
+                response_schema=schema,
             ),
         )
     except (httpx.TimeoutException, Httpx2Timeout) as exc:
@@ -344,7 +354,7 @@ def call_gemini_review(
 
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
-    return ReviewResult.model_validate(data)
+    return schema.model_validate(data)
 
 
 def is_valid_inline_range(
@@ -605,6 +615,8 @@ def main() -> None:
     if missing:
         print(f"[ERROR] Thiếu biến môi trường: {', '.join(missing)}", file=sys.stderr)
         sys.exit(1)
+
+    assert repo and pr_number and github_token and gemini_api_key
 
     try:
         comment_id = os.getenv("REQUEST_COMMENT_ID", "")

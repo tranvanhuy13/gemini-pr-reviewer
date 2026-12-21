@@ -6,3 +6,7 @@ __pycache__/
 .vercel/
 .venv/
 venv/
+.codex-tools/
+.mypy_cache/
+.ruff_cache/
+ci-reports/
