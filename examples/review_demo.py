@@ -9,4 +9,4 @@ def add_score(score, scores=None):
 
 
 def average_score(scores):
-    return sum(scores) / len(scores)
+    return sum(scores) / len(scores) if scores else 0
