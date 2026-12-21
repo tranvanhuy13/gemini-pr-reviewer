@@ -29,8 +29,10 @@ class ReviewProgress:
             body += (f"[Yêu cầu review](https://github.com/{self.repo}/pull/{self.pr_number}"
                      f"#issuecomment-{self.request_comment_id})\n\n")
         if loading:
+            # GitHub adds a muted background when both dimensions are supplied.
+            # Width alone preserves the APNG's transparency and natural ratio.
             body += (f'<img src="{ANIMATION_URL}" alt="Gwen đang chạy, chờ kết quả review" '
-                     'width="192" height="208">\n\n')
+                     'width="192">\n\n')
             body += "**Đang tải… đang chờ Gemini phản hồi.**\n\n"
         body += message
         if loading:

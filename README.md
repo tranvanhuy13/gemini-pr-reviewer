@@ -46,6 +46,8 @@ Sau khi GitHub xác nhận đăng review thành công, Gwen xóa comment loading
 
 Hoạt ảnh nằm trong `assets/gwen-loading.png` (APNG trong suốt), được làm mượt từ GIF nguồn `assets/source/03-run-left.gif`. Giữ nguyên 8 khung hình, thời lượng từng khung và vòng lặp; ảnh được nội suy Lanczos lên 384 × 416 rồi làm mượt nhẹ với alpha nhân trước để tránh viền tối. Bot hiển thị ở 192 × 208; APNG giữ được viền bán trong suốt trên cả nền sáng và tối, không bị giới hạn alpha nhị phân của GIF.
 
+Thẻ ảnh chỉ đặt `width="192"`, để trình duyệt tự tính chiều cao theo tỷ lệ gốc. Không thêm `height`: GitHub sẽ tự chèn nền `--bgColor-muted` khi có cả hai kích thước, tạo khung nền lệch màu comment. Giữ nền trong suốt giúp Gwen hòa với nền GitHub ở cả giao diện sáng và tối.
+
 Trước khi làm mượt, script nối khe đứt một pixel bằng phép đóng hình thái 3 × 3, lấy màu lân cận để vá khe và loại chấm rời tối đa 6 pixel. GIF nguồn được giữ nguyên để có thể điều chỉnh lại mức sửa.
 
 Tạo lại bằng `python scripts/generate_loading_animation.py` sau khi cài Pillow (`python -m pip install Pillow`); server không cần Pillow. Ảnh được tải từ nhánh `main` sau khi merge; text vẫn đọc được khi ảnh không hiển thị. Đây là minh họa, không phải heartbeat; nếu quá 5 phút chưa cập nhật, kiểm tra PR và log trước khi gọi lại.
