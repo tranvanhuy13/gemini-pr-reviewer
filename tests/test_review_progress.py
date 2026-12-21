@@ -10,6 +10,40 @@ from review_progress import ANIMATION_URL, ReviewProgress
 
 
 class ReviewProgressTests(unittest.TestCase):
+    def test_publish_replaces_loading_and_finish_preserves_result(self):
+        with self.progress() as progress:
+            progress.publish("Testcase result")
+            progress.finish({"status": "testcase_generated"})
+        self.post.assert_called_once()
+        self.update.assert_called_once()
+        self.assertEqual(self.update.call_args.kwargs["json"]["body"], "Testcase result")
+        self.delete.assert_not_called()
+
+    def test_publish_only_recreates_a_confirmed_missing_comment(self):
+        self.update.return_value.status_code = 404
+        with self.progress() as progress:
+            progress.publish("Testcase result")
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(self.post.call_args.kwargs["json"]["body"], "Testcase result")
+
+    def test_ambiguous_publish_failure_does_not_create_another_comment(self):
+        self.update.side_effect = requests.Timeout("Ambiguous PATCH")
+        with self.progress() as progress:
+            with self.assertRaises(requests.Timeout):
+                progress.publish("Testcase result")
+            self.assertTrue(progress.terminal_attempted)
+            self.assertFalse(progress.finalized)
+        self.post.assert_called_once()
+
+    def test_two_testcase_jobs_publish_only_to_their_own_comment(self):
+        self.post.return_value.json.side_effect = [{"id": 99}, {"id": 100}]
+        with self.progress() as first, self.progress() as second:
+            first.publish("First result")
+            second.publish("Second result")
+        self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in self.update.call_args_list], ["99", "100"])
+        self.assertEqual(self.post.call_count, 2)
+        self.delete.assert_not_called()
+
     def setUp(self):
         post = patch("review_progress.requests.post")
         update = patch("review_progress.requests.patch")

@@ -71,7 +71,7 @@ Phù hợp kiến trúc hiện tại: webhook FastAPI gọi review trong Backgro
 4. Gemini sinh tối đa 3 test cùng nguồn contract, giả định và file context đã dùng. Nếu context chưa đủ thì bỏ qua candidate và nêu lý do.
 5. Validate schema, đường dẫn, kích thước và cú pháp test; bảo đảm test import code thật, không sao chép hàm nghi lỗi vào test. Kiểm tra cú pháp không đồng nghĩa chạy thành công.
 6. Đọc lại head trước khi công bố. Nếu đã đổi, đánh dấu stale; không gắn kết quả vào head mới.
-7. Đăng comment có nhãn `proposed` hoặc lý do không thể sinh test. Không diễn giải text từ model như kết quả runner.
+7. Cập nhật comment loading thành kết quả có nhãn `proposed` hoặc lý do không thể sinh test; không đăng comment lỗi thứ hai. Chỉ tạo comment thay thế nếu loading chưa tạo được hoặc đã bị xóa. Không diễn giải text từ model như kết quả runner.
 
 Giới hạn MVP: 20 file context, 100 KB/file, 60.000 ký tự source tổng, tối đa 10.000 ký tự/test. Giảm số candidate khi thiếu ngân sách; không bắt đầu bước model nếu không còn đủ thời gian đăng kết quả. Áp dụng cùng cost guard/fallback của review, không gọi model để sửa test lặp vô hạn.
 

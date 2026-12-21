@@ -37,7 +37,7 @@ Mỗi đề xuất gồm vị trí nghi lỗi, kỳ vọng, đoạn trích ngu�
 
 **Test đề xuất — chưa chạy:** bot không thực thi code PR hoặc test mới trên server. Kiểm tra cấu trúc không xác nhận test gọi đúng hành vi, contract đúng hay test sẽ thất bại. Người review cần kiểm tra nội dung rồi chạy trong môi trường phù hợp. Test pass không chứng minh code đúng trong mọi trường hợp.
 
-Loading, liên kết trả lời và thông báo lỗi của `testcase`/`tc`/`test` đều dùng nhãn **testcase**. Trạng thái lỗi testcase không phải một review mới và không gửi approve/request changes.
+Loading, liên kết trả lời và thông báo lỗi của `testcase`/`tc`/`test` đều dùng nhãn **testcase**. Khi hoàn tất hoặc gặp lỗi, bot cập nhật chính comment loading thành kết quả cuối, không đăng thêm comment trạng thái testcase. Nếu ban đầu không tạo được loading hoặc comment đã bị xóa (GitHub trả 404), bot mới tạo comment kết quả thay thế. Trạng thái lỗi testcase không phải một review mới và không gửi approve/request changes.
 
 Trước khi đăng kết quả, bot đọc lại head. Nếu PR đã đổi commit, comment ghi **stale**, giữ SHA cũ và hướng dẫn gọi lại. Đây là kiểm tra tại thời điểm công bố, không khóa PR khỏi cập nhật tiếp theo.
 
@@ -87,6 +87,8 @@ Artifact được đọc trong bộ nhớ, không thực thi hoặc giải nén 
 Mỗi yêu cầu có một comment loading riêng với hoạt ảnh Gwen đang chạy, liên kết về comment gọi bot. Comment cập nhật khi đọc context, chờ model, chuyển model, hoàn tất hoặc gặp lỗi. Các yêu cầu đồng thời không ghi đè trạng thái của nhau.
 
 Sau khi GitHub xác nhận đăng review thành công, Gwen xóa comment loading và comment trạng thái model do chính yêu cầu đó tạo. Bot không xóa comment người dùng, thread review hoặc comment của yêu cầu khác. Nếu lỗi hoặc hết thời gian, comment lý do được giữ lại và bỏ hoạt ảnh. Lỗi cập nhật/xóa comment không làm hỏng review.
+
+Với lệnh testcase, comment loading được giữ lại và cập nhật thành kết quả/test đề xuất hoặc lý do lỗi; hoạt ảnh được bỏ ở trạng thái cuối. Lỗi Gemini hiển thị model, HTTP status và loại lỗi khi có. Nếu GitHub trả lỗi ghi không rõ đã thành công hay chưa (ví dụ timeout), bot không POST lại để tránh tạo comment trùng; cần kiểm tra comment và log trước khi gọi lại.
 
 Hoạt ảnh nằm trong `assets/gwen-loading.png` (APNG trong suốt), được làm mượt từ GIF nguồn `assets/source/03-run-left.gif`. Giữ nguyên 8 khung hình, thời lượng từng khung và vòng lặp; ảnh được nội suy Lanczos lên 384 × 416 rồi làm mượt nhẹ với alpha nhân trước để tránh viền tối. Bot hiển thị ở 192 × 208; APNG giữ được viền bán trong suốt trên cả nền sáng và tối, không bị giới hạn alpha nhị phân của GIF.
 
@@ -178,6 +180,8 @@ python scripts/run_ci_checks.py
 ```
 
 Script chạy cả ba công cụ kể cả khi một check thất bại, trả exit code khác 0 nếu có check lỗi và ghi báo cáo vào `ci-reports/` (không commit). Có thể đặt `CI_HEAD_SHA`/`CI_HEAD_REPOSITORY`; nếu không đặt SHA thì dùng `git rev-parse HEAD`.
+
+Schema gửi qua `response_schema` được chuyển đổi riêng khỏi model Pydantic dùng để validate kết quả. Gemini Developer API đã trả HTTP 400 với `additional_properties` do `extra="forbid"` sinh ra, dù SDK vẫn serialize được. Adapter loại trường đó khỏi schema gửi đi ở cả object ngoài và object lồng nhau; ứng dụng vẫn dùng model gốc để chặn field thừa, đường dẫn sai và giới hạn kích thước. Regression tests chạy qua SDK thật với HTTP transport giả lập từ chối đúng field gây lỗi, rồi đi hết luồng source → kết quả model không rỗng → validation → một comment cuối. Chúng không gọi Gemini trực tiếp.
 
 Cấu trúc chính:
 
