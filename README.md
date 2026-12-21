@@ -1,5 +1,37 @@
 # gemini-pr-reviewer
 
+## Deploy GitHub App lên Vercel
+
+Import repo vào Vercel với **Root Directory** là gốc repo và framework
+**FastAPI**. Không đặt Dockerfile, Build Command hoặc Output Directory.
+`app.py` nạp ứng dụng dùng chung và `vercel.json` đóng gói cả module review.
+
+Thêm các biến sau cho **Production** và **Preview**:
+
+| Biến | Giá trị |
+| --- | --- |
+| `GEMINI_API_KEY` | API key của bạn từ Google AI Studio |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` |
+| `ALLOWED_USERS` | `tranvanhuy13` |
+| `GITHUB_APP_ID` | `6321220` |
+| `GITHUB_WEBHOOK_SECRET` | Chuỗi ngẫu nhiên, trùng Secret của GitHub App |
+| `GITHUB_APP_PRIVATE_KEY` | Toàn bộ nội dung file `.pem` |
+
+Nhập secret trực tiếp trong Vercel; không commit file khóa hoặc `.env`.
+Redeploy sau khi thay đổi biến môi trường. Kiểm tra `/health` trả
+`{"status":"ok","model":"gemini-4-hydrogen"}`.
+
+Trong GitHub App, đặt Webhook URL thành `https://<production-domain>/webhook`,
+giữ SSL verification bật và đăng ký sự kiện **Issue comment** cùng quyền
+**Contents: Read**, **Issues: Read and write**, **Pull requests: Read and write**.
+Cài App vào các repo cần dùng, rồi comment `@gemini-bot review` trên một PR.
+Production domain phải truy cập được từ GitHub, không yêu cầu đăng nhập Vercel.
+
+Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có
+hàng đợi bền vững hoặc tự retry. Giới hạn cấu hình là 300 giây; tác vụ có thể
+bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
+kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
+
 Bot review code tự động trên GitHub Pull Request bằng GitHub Actions và Gemini API (`gemini-2.5-flash`, Python 3.12).
 
 ## Cấu trúc dự án
