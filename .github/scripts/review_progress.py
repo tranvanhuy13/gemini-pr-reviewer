@@ -24,7 +24,7 @@ class ReviewProgress:
         self.started = time.monotonic()
 
     def _body(self, message, loading=False):
-        body = "### 🤖 huy reviewer\n\n"
+        body = "### 🤖 Gwen\n\n"
         if self.request_comment_id:
             body += (f"[Yêu cầu review](https://github.com/{self.repo}/pull/{self.pr_number}"
                      f"#issuecomment-{self.request_comment_id})\n\n")

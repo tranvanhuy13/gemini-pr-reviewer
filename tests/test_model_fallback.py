@@ -194,7 +194,7 @@ class StatusCommentTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[0],
                          "https://api.github.com/repos/owner/repo/issues/1/comments")
         body = post.call_args.kwargs["json"]["body"]
-        self.assertIn("huy reviewer", body)
+        self.assertIn("Gwen", body)
         self.assertIn("https://github.com/owner/repo/pull/1#issuecomment-456", body)
         self.assertIn("Model overloaded", body)
         post.return_value.raise_for_status.assert_called_once()
