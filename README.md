@@ -3,6 +3,10 @@
 Bot review PR bằng Gemini. Lệnh gọi: **`@huy-reviewer review`**.
 Lệnh cũ `@gemini-bot review` vẫn được hỗ trợ.
 
+Review tự động chỉ chạy qua GitHub App `gemini-pr-reviewer-huy[bot]` trên
+Vercel. Repo không còn workflow review bằng GitHub Actions để tránh cùng
+một lệnh tạo hai lượt review/comment dưới hai danh tính khác nhau.
+
 ## Trạng thái loading trên PR
 
 Ngay khi bắt đầu xử lý, bot tạo một comment có GIF robot đọc code và dòng
@@ -43,7 +47,8 @@ diff có thể được rút ngắn khi cần. Review cho biết số artifact �
 chế context. Thiếu quyền, không có artifact hoặc lỗi tải không chặn review diff.
 
 GitHub App cần thêm quyền repository **Actions: Read-only**, và installation
-cần chấp nhận quyền mới. Workflow đi kèm đã khai báo `actions: read`.
+cần chấp nhận quyền mới. Quyền này dùng để đọc artifact của các workflow CI
+trong repo được review, không dùng để chạy một bot review Actions thứ hai.
 Chức năng này đọc Actions artifacts dạng text, chưa phân tích ảnh, PDF hay
 file đính kèm từ URL trong description; không tự truy cập URL ngoài GitHub.
 
@@ -121,17 +126,20 @@ tối đa 15 giây/lần và tối đa 2 lần thử; fallback khi hết quota n
 bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
 kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
-Bot review code tự động trên GitHub Pull Request bằng GitHub Actions và Gemini API (ưu tiên `gemini-4-hydrogen`, Python 3.12).
+Bot review code tự động trên GitHub Pull Request bằng GitHub App và Gemini API (ưu tiên `gemini-4-hydrogen`, Python 3.12).
 
 ## Cấu trúc dự án
 
 ```text
 gemini-pr-reviewer/
 ├── .github/
-│   ├── scripts/
-│   │   └── review.py
-│   └── workflows/
-│       └── gemini-review.yml
+│   └── scripts/
+│       ├── review.py
+│       ├── review_context.py
+│       └── review_progress.py
+├── github-app/
+│   ├── app.py
+│   └── Dockerfile
 ├── .gitignore
 ├── README.md
 └── requirements.txt
@@ -139,15 +147,15 @@ gemini-pr-reviewer/
 
 ## Cài đặt nhanh trong 3 bước
 
-1. **Giải nén & đưa vào repo GitHub**
-   - Copy toàn bộ thư mục `.github/` và file `requirements.txt` vào thư mục gốc (root) của repo cần dùng, sau đó push lên nhánh mặc định (`main`).
-   - *(Hoặc tạo trực tiếp một repo mới từ thư mục này nếu muốn thử nghiệm độc lập.)*
+1. **Deploy GitHub App**
+   - Deploy repo bot lên Vercel theo hướng dẫn ở trên và cấu hình Webhook URL.
+   - Không cần copy workflow review vào các repo muốn được review.
 
-2. **Thêm Secret `GEMINI_API_KEY`**
-   - Vào **Settings → Secrets and variables → Actions → New repository secret**.
-   - Name: `GEMINI_API_KEY`
-   - Secret: API key lấy từ Google AI Studio.
-   - `GITHUB_TOKEN` được GitHub Actions tự cấp sẵn (đã khai báo quyền `pull-requests: write`, `contents: read`, `issues: write` trong workflow).
+2. **Cấu hình và cài App**
+   - Nhập `GEMINI_API_KEY` cùng các biến còn lại trực tiếp trong Vercel.
+   - Cài `gemini-pr-reviewer-huy` vào repo cần review. App tự tạo installation token.
+   - Nếu repo đó từng có workflow review dùng `GITHUB_TOKEN`, hãy tắt/xóa workflow
+     đó để không phát sinh comment từ `github-actions[bot]`.
 
 3. **Kích hoạt review**
    - Mở một Pull Request bất kỳ trên repo.
