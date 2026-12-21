@@ -33,6 +33,9 @@ class DailyQuotaDetectionTests(unittest.TestCase):
 
 class ModelFallbackTests(unittest.TestCase):
     def setUp(self):
+        progress_patcher = patch.object(review, "ReviewProgress")
+        self.progress = progress_patcher.start().return_value.__enter__.return_value
+        self.addCleanup(progress_patcher.stop)
         patches = {
             "get_pr_info": {"head": {"sha": "abc"}, "title": "Test", "body": "Acceptance criteria"},
             "get_pr_files": [],
