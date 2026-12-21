@@ -44,14 +44,30 @@ class VercelAppTests(unittest.TestCase):
             "action": "created",
             "issue": {"number": 1, "pull_request": {}},
             "sender": {"login": "tranvanhuy13", "type": "User"},
-            "comment": {"body": "@gemini-bot review"},
+            "comment": {"id": 456, "body": "@huy-reviewer review"},
             "repository": {"full_name": "tranvanhuy13/gemini-pr-reviewer"},
             "installation": {"id": 123},
         }
         with patch.object(entrypoint.github_app, "_handle_review_job") as job:
             response = self.post_event("issue_comment", payload)
         self.assertEqual(response.status_code, 202)
-        job.assert_called_once_with("tranvanhuy13/gemini-pr-reviewer", 1, 123)
+        job.assert_called_once_with("tranvanhuy13/gemini-pr-reviewer", 1, 123, 456)
+
+        payload["comment"]["body"] = "@gemini-bot review"
+        with patch.object(entrypoint.github_app, "_handle_review_job") as job:
+            self.assertEqual(self.post_event("issue_comment", payload).status_code, 202)
+        job.assert_called_once_with("tranvanhuy13/gemini-pr-reviewer", 1, 123, 456)
+
+    def test_bot_status_comment_does_not_trigger_itself(self):
+        payload = {
+            "action": "created", "issue": {"number": 1, "pull_request": {}},
+            "sender": {"login": "huy-reviewer[bot]", "type": "Bot"},
+            "comment": {"body": "Try @huy-reviewer review"},
+        }
+        with patch.object(entrypoint.github_app, "_handle_review_job") as job:
+            response = self.post_event("issue_comment", payload)
+        self.assertEqual(response.json()["status"], "ignored")
+        job.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -8,14 +8,15 @@ import jwt
 import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 
-from review import DEFAULT_GEMINI_MODEL, run_pr_review
+from review import DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
 
-app = FastAPI(title="Gemini PR Reviewer GitHub App", version="1.0.0")
+app = FastAPI(title="huy reviewer", version="1.1.0")
 
-TRIGGER_KEYWORD = os.getenv("TRIGGER_KEYWORD", "@gemini-bot review").lower()
+TRIGGER_KEYWORD = os.getenv("TRIGGER_KEYWORD", "@huy-reviewer review").lower()
+TRIGGER_KEYWORDS = {TRIGGER_KEYWORD, "@huy-reviewer review", "@gemini-bot review"}
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
 ALLOWED_USERS = {
     u.strip().lower()
@@ -73,8 +74,11 @@ def _get_installation_token(installation_id: int) -> str:
     return resp.json()["token"]
 
 
-def _handle_review_job(repo: str, pr_number: int, installation_id: int) -> None:
+def _handle_review_job(
+    repo: str, pr_number: int, installation_id: int, request_comment_id: int | None = None,
+) -> None:
     started = time.monotonic()
+    token = None
     logger.info("Bắt đầu review %s#%s model=%s", repo, pr_number, GEMINI_MODEL)
     try:
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
@@ -89,6 +93,7 @@ def _handle_review_job(repo: str, pr_number: int, installation_id: int) -> None:
             github_token=token,
             gemini_api_key=gemini_api_key,
             model=GEMINI_MODEL,
+            request_comment_id=request_comment_id,
         )
         logger.info(
             "Kết quả review %s#%s sau %.1fs -> %s",
@@ -98,6 +103,16 @@ def _handle_review_job(repo: str, pr_number: int, installation_id: int) -> None:
         logger.warning("Cost guard chặn job %s#%s: %s", repo, pr_number, guard_err)
     except Exception:
         logger.exception("Lỗi khi xử lý review %s#%s", repo, pr_number)
+        if token:
+            try:
+                post_status_comment(
+                    repo, pr_number, github_headers(token),
+                    "Không thể hoàn tất yêu cầu review do lỗi kết nối hoặc xử lý. "
+                    "Chưa xác nhận có review mới; vui lòng kiểm tra PR trước khi thử lại.",
+                    request_comment_id,
+                )
+            except Exception:
+                logger.exception("Không thể đăng trạng thái cho %s#%s", repo, pr_number)
 
 
 @app.get("/health")
@@ -135,7 +150,7 @@ async def webhook(
         return {"status": "ignored", "reason": f"unauthorized_sender={sender_login}"}
 
     comment_body = (data.get("comment") or {}).get("body") or ""
-    if TRIGGER_KEYWORD not in comment_body.lower():
+    if not any(keyword in comment_body.lower() for keyword in TRIGGER_KEYWORDS if keyword):
         return {"status": "ignored", "reason": "no_trigger"}
 
     repo = (data.get("repository") or {}).get("full_name")
@@ -145,5 +160,9 @@ async def webhook(
     if not repo or not pr_number or not installation_id:
         raise HTTPException(status_code=400, detail="Thiếu thông tin repo, PR hoặc installation.id")
 
-    background_tasks.add_task(_handle_review_job, repo, int(pr_number), int(installation_id))
+    comment_id = (data.get("comment") or {}).get("id")
+    comment_id = comment_id if isinstance(comment_id, int) else None
+    background_tasks.add_task(
+        _handle_review_job, repo, int(pr_number), int(installation_id), comment_id,
+    )
     return {"status": "queued", "repo": repo, "pr_number": str(pr_number)}
