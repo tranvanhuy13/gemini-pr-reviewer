@@ -7,6 +7,13 @@ Review tự động chỉ chạy qua GitHub App `gemini-pr-reviewer-huy[bot]` tr
 Vercel. Repo không còn workflow review bằng GitHub Actions để tránh cùng
 một lệnh tạo hai lượt review/comment dưới hai danh tính khác nhau.
 
+Kết quả cuối vẫn là **Pull Request Review** như trước: tiêu đề **Gemini Code
+Review**, tóm tắt, nhận xét inline theo dòng/hunk, nhãn BLOCKER/SUGGESTION và
+khối `suggestion` để GitHub hiển thị **Suggested change / Commit suggestions**.
+Có BLOCKER thì gửi `REQUEST_CHANGES`; chỉ có gợi ý thì gửi `COMMENT`.
+Comment loading/tình trạng model không thay thế bản review cuối. Nếu Gemini
+không trả được kết quả, bot chỉ báo trạng thái, không tự tạo review giả.
+
 ## Trạng thái loading trên PR
 
 Ngay khi bắt đầu xử lý, bot tạo một comment có GIF robot đọc code và dòng

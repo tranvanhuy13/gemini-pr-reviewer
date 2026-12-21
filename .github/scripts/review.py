@@ -405,7 +405,7 @@ def post_review(
 
     event = "REQUEST_CHANGES" if has_blocker else "COMMENT"
 
-    summary_parts = [f"### 🤖 huy reviewer\n\n{review.summary}"]
+    summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
     if fallback_comments:
         summary_parts.append(
             "\n---\n**Các nhận xét ngoài phạm vi diff hunk (không thể gắn inline):**\n\n"
@@ -429,7 +429,7 @@ def post_review(
         fallback_payload = {
             "commit_id": commit_sha,
             "body": (
-                f"### 🤖 huy reviewer\n\n{review.summary}\n\n"
+                f"### 🤖 Gemini Code Review\n\n{review.summary}\n\n"
                 "**Chi tiết nhận xét (đã gom tổng quan do giới hạn vị trí diff):**\n\n"
                 + "\n\n".join(all_fallback)
             ),
