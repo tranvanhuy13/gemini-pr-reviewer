@@ -9,8 +9,6 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, Field
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
-MAX_DIFF_CHARS = 120_000
 ALLOWED_FREE_MODELS = frozenset({
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
@@ -18,6 +16,9 @@ ALLOWED_FREE_MODELS = frozenset({
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 })
+
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+MAX_DIFF_CHARS = 120_000
 MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
 
@@ -53,7 +54,7 @@ Hãy trả về KẾT QUẢ DUY NHẤT dưới dạng JSON thuần (không bọc
       "path": "duong/dan/file.py",
       "line": 42,
       "start_line": 40,
-      "body": "Giải thích ngắn gọn vấn đề...\n\n```suggestion\n<đoạn code thay thế chính xác>\n```",
+      "body": "Giải thích ngắn gọn vấn đề...\\n\\n```suggestion\\n<đoạn code thay thế chính xác>\\n```",
       "severity": "BLOCKER"
     }
   ]
@@ -63,16 +64,29 @@ Quy tắc bắt buộc:
 1. Chỉ nhận xét các dòng có nhãn số dòng [L...] trong diff (ưu tiên dòng thêm mới `+` hoặc dòng ngữ cảnh liền kề).
 2. `path` phải khớp chính xác đường dẫn file trong diff.
 3. `line` là số nguyên tương ứng nhãn [L...]. Chỉ thêm `start_line` khi thay thế nhiều dòng liên tiếp (phải thỏa `start_line < line` và cùng nằm trong một hunk).
-4. Trong `body`, giải thích ngắn gọn vấn đề và BẮT BUỘC dùng cú pháp GitHub suggestion block để người dùng bấm "Commit suggestion":
+4. Trong `body`, giải thích ngắn gọn vấn đề và BẮT BUỘC có một dòng trống (\\n\\n) trước ```suggestion, đặt ``` đóng trên dòng riêng, và GIỮ NGUYÊN chính xác số khoảng trắng thụt lề (indentation) giống hệt file gốc:
 
 ```suggestion
-<đoạn code đã sửa thay thế đúng cho dòng đó (hoặc dải từ start_line đến line), giữ nguyên indentation>
+<đoạn code đã sửa thay thế đúng cho dòng đó (hoặc dải từ start_line đến line)>
 ```
-
-- Phải có một dòng trống (\n\n) trước ```suggestion, đặt ``` đóng trên dòng riêng, và giữ nguyên chính xác số khoảng trắng thụt lề (indentation) của từng dòng code trong block suggestion giống hệt file gốc.
 5. Đặt `severity` là `"BLOCKER"` cho bug nghiêm trọng, lỗ hổng bảo mật, lỗi logic/crash; `"SUGGESTION"` cho tối ưu, readability, style.
 6. Không nhận xét vụn vặt nếu code đã ổn; nếu không có vấn đề gì thì trả `"comments": []`.
 """
+
+
+def enforce_zero_cost_guard(model: str, diff_text: str) -> None:
+    """Chặn model trả phí và vượt ngưỡng token trước khi gọi Gemini API."""
+    if model not in ALLOWED_FREE_MODELS:
+        raise ValueError(
+            f"[COST_GUARD] Chặn model '{model}': không nằm trong danh sách Free Tier cho phép "
+            f"({', '.join(sorted(ALLOWED_FREE_MODELS))})."
+        )
+    est_tokens = len(diff_text) // 3
+    if est_tokens > MAX_EST_INPUT_TOKENS:
+        raise ValueError(
+            f"[COST_GUARD] Diff quá lớn (~{est_tokens} tokens > {MAX_EST_INPUT_TOKENS}). "
+            "Dừng an toàn để bảo vệ hạn mức miễn phí."
+        )
 
 
 def github_headers(token: str) -> dict[str, str]:
@@ -83,14 +97,14 @@ def github_headers(token: str) -> dict[str, str]:
     }
 
 
-def get_pr_info(repo: str, pr_number: str, headers: dict[str, str]) -> dict:
+def get_pr_info(repo: str, pr_number: int | str, headers: dict[str, str]) -> dict:
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
     resp = requests.get(url, headers=headers, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
 
-def get_pr_files(repo: str, pr_number: str, headers: dict[str, str]) -> list[dict]:
+def get_pr_files(repo: str, pr_number: int | str, headers: dict[str, str]) -> list[dict]:
     files: list[dict] = []
     page = 1
     while True:
@@ -172,27 +186,21 @@ def strip_markdown_fences(text: str) -> str:
     return text.strip()
 
 
-def enforce_zero_cost_guard(model: str, diff_text: str) -> None:
-    if model not in ALLOWED_FREE_MODELS:
-        print(
-            f"[COST_GUARD] Model '{model}' không nằm trong danh sách miễn phí được phép: "
-            f"{sorted(ALLOWED_FREE_MODELS)}. Dừng an toàn.",
-            file=sys.stderr,
-        )
-        sys.exit(0)
-
-    est_input_tokens = len(diff_text) // 3
-    if est_input_tokens > MAX_EST_INPUT_TOKENS:
-        print(
-            f"[COST_GUARD] Ước tính input tokens ({est_input_tokens}) vượt giới hạn "
-            f"{MAX_EST_INPUT_TOKENS}. Dừng an toàn.",
-            file=sys.stderr,
-        )
-        sys.exit(0)
+def normalize_suggestion_block(body: str) -> str:
+    """Đảm bảo có dòng trống (\n\n) trước ```suggestion và ``` đóng nằm trên dòng riêng."""
+    body = re.sub(r"([^\n])\n?(```suggestion)", r"\1\n\n\2", body)
+    body = re.sub(r"([^\n`])(```)(?=\s|$)", r"\1\n\2", body)
+    return body
 
 
-def call_gemini_review(api_key: str, pr_title: str, pr_body: str, diff_text: str) -> ReviewResult:
-    enforce_zero_cost_guard(GEMINI_MODEL, diff_text)
+def call_gemini_review(
+    api_key: str,
+    pr_title: str,
+    pr_body: str,
+    diff_text: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+) -> ReviewResult | None:
+    enforce_zero_cost_guard(model, diff_text)
 
     client = genai.Client(api_key=api_key)
     user_prompt = (
@@ -203,7 +211,7 @@ def call_gemini_review(api_key: str, pr_title: str, pr_body: str, diff_text: str
 
     try:
         response = client.models.generate_content(
-            model=GEMINI_MODEL,
+            model=model,
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -215,11 +223,8 @@ def call_gemini_review(api_key: str, pr_title: str, pr_body: str, diff_text: str
         )
     except errors.ClientError as exc:
         if exc.code == 429:
-            print(
-                f"[COST_GUARD] Nhận lỗi 429 (rate limit/quota) từ Gemini API: {exc}. Dừng an toàn.",
-                file=sys.stderr,
-            )
-            sys.exit(0)
+            print("[COST_GUARD] Đã chạm hạn mức Free Tier (HTTP 429). Dừng an toàn, không tính phí.")
+            return None
         raise
 
     raw_text = strip_markdown_fences(response.text or "{}")
@@ -243,32 +248,22 @@ def is_valid_inline_range(
     if start_line >= line:
         return False
 
-    return any(
-        all(ln in hunk for ln in range(start_line, line + 1))
-        for hunk in hunks
-    )
+    return any(all(ln in hunk for ln in range(start_line, line + 1)) for hunk in hunks)
 
 
 def format_fallback_comment(c: ReviewComment) -> str:
     line_info = f"L{c.start_line}-L{c.line}" if c.start_line else f"L{c.line}"
-    return f"#### [{c.severity}] `{c.path}` ({line_info})\n\n{c.body}"
-
-
-def normalize_suggestion_block(body: str) -> str:
-    """Đảm bảo có dòng trống (\\n\\n) trước ```suggestion và ``` đóng nằm trên dòng riêng."""
-    body = re.sub(r"([^\n])\n?(```suggestion)", r"\1\n\n\2", body)
-    body = re.sub(r"([^\n`])(```)(?=\s|$)", r"\1\n\2", body)
-    return body
+    return f"#### [{c.severity}] `{c.path}` ({line_info})\n\n{normalize_suggestion_block(c.body)}"
 
 
 def post_review(
     repo: str,
-    pr_number: str,
+    pr_number: int | str,
     commit_sha: str,
     headers: dict[str, str],
     review: ReviewResult,
     valid_hunks_by_file: dict[str, list[set[int]]],
-) -> None:
+) -> dict:
     inline_comments: list[dict] = []
     fallback_comments: list[str] = []
     has_blocker = False
@@ -327,7 +322,40 @@ def post_review(
         resp = requests.post(url, headers=headers, json=fallback_payload, timeout=30)
 
     resp.raise_for_status()
-    print(f"[OK] Đã đăng review ({event}) với {len(inline_comments)} inline comment(s).")
+    print(f"[OK] Đã đăng review ({event}) với {len(inline_comments)} inline comment(s) cho {repo}#{pr_number}.")
+    return {"event": event, "inline_comments": len(inline_comments), "fallback_comments": len(fallback_comments)}
+
+
+def run_pr_review(
+    repo: str,
+    pr_number: int | str,
+    github_token: str,
+    gemini_api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+) -> dict:
+    """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
+    headers = github_headers(github_token)
+    pr_info = get_pr_info(repo, pr_number, headers)
+    commit_sha = pr_info["head"]["sha"]
+    files = get_pr_files(repo, pr_number, headers)
+
+    diff_text, valid_hunks_by_file = build_diff_payload(files)
+    if not diff_text.strip():
+        print(f"[INFO] {repo}#{pr_number}: Không có diff text để review.")
+        return {"status": "skipped", "reason": "empty_diff"}
+
+    review = call_gemini_review(
+        api_key=gemini_api_key,
+        pr_title=pr_info.get("title", ""),
+        pr_body=pr_info.get("body", ""),
+        diff_text=diff_text,
+        model=model,
+    )
+    if review is None:
+        return {"status": "rate_limited"}
+
+    result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file)
+    return {"status": "reviewed", **result}
 
 
 def main() -> None:
@@ -350,23 +378,11 @@ def main() -> None:
         print(f"[ERROR] Thiếu biến môi trường: {', '.join(missing)}", file=sys.stderr)
         sys.exit(1)
 
-    headers = github_headers(github_token)
-    pr_info = get_pr_info(repo, pr_number, headers)
-    commit_sha = pr_info["head"]["sha"]
-    files = get_pr_files(repo, pr_number, headers)
-
-    diff_text, valid_hunks_by_file = build_diff_payload(files)
-    if not diff_text.strip():
-        print("[INFO] Không có diff text nào để review (có thể chỉ có file nhị phân).")
-        return
-
-    review = call_gemini_review(
-        api_key=gemini_api_key,
-        pr_title=pr_info.get("title", ""),
-        pr_body=pr_info.get("body", ""),
-        diff_text=diff_text,
-    )
-    post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file)
+    try:
+        run_pr_review(repo=repo, pr_number=pr_number, github_token=github_token, gemini_api_key=gemini_api_key)
+    except ValueError as guard_err:
+        print(str(guard_err))
+        sys.exit(0)
 
 
 if __name__ == "__main__":
