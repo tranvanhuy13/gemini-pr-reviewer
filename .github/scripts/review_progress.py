@@ -79,6 +79,9 @@ class ReviewProgress:
                        "Đã dừng chờ; xem comment tình trạng model để biết chi tiết.")
         elif status == "skipped":
             message = "ℹ️ **Không có diff phù hợp để review.** Tác vụ đã kết thúc."
+        elif status == "budget_exhausted":
+            message = ("⏱️ **Đã dừng vì hết thời gian xử lý cho phép.** "
+                       "Không tiếp tục chuyển model. Kiểm tra kết quả trên PR trước khi gọi lại.")
         else:
             message = "ℹ️ Tác vụ đã kết thúc. Kiểm tra kết quả và comment trạng thái trên PR."
         self._update(f"{message}\n\nThời gian xử lý: {time.monotonic() - self.started:.0f} giây.")

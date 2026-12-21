@@ -3,6 +3,17 @@
 Bot review PR bằng Gemini. Lệnh gọi: **`@huy-reviewer review`**.
 Lệnh cũ `@gemini-bot review` vẫn được hỗ trợ.
 
+Review tự động chỉ chạy qua GitHub App `gemini-pr-reviewer-huy[bot]` trên
+Vercel. Repo không còn workflow review bằng GitHub Actions để tránh cùng
+một lệnh tạo hai lượt review/comment dưới hai danh tính khác nhau.
+
+Kết quả cuối vẫn là **Pull Request Review** như trước: tiêu đề **Gemini Code
+Review**, tóm tắt, nhận xét inline theo dòng/hunk, nhãn BLOCKER/SUGGESTION và
+khối `suggestion` để GitHub hiển thị **Suggested change / Commit suggestions**.
+Có BLOCKER thì gửi `REQUEST_CHANGES`; chỉ có gợi ý thì gửi `COMMENT`.
+Comment loading/tình trạng model không thay thế bản review cuối. Nếu Gemini
+không trả được kết quả, bot chỉ báo trạng thái, không tự tạo review giả.
+
 ## Trạng thái loading trên PR
 
 Ngay khi bắt đầu xử lý, bot tạo một comment có GIF robot đọc code và dòng
@@ -43,15 +54,16 @@ diff có thể được rút ngắn khi cần. Review cho biết số artifact �
 chế context. Thiếu quyền, không có artifact hoặc lỗi tải không chặn review diff.
 
 GitHub App cần thêm quyền repository **Actions: Read-only**, và installation
-cần chấp nhận quyền mới. Workflow đi kèm đã khai báo `actions: read`.
+cần chấp nhận quyền mới. Quyền này dùng để đọc artifact của các workflow CI
+trong repo được review, không dùng để chạy một bot review Actions thứ hai.
 Chức năng này đọc Actions artifacts dạng text, chưa phân tích ảnh, PDF hay
 file đính kèm từ URL trong description; không tự truy cập URL ngoài GitHub.
 
 ## Ưu tiên model và phản hồi tình trạng
 
 Mỗi yêu cầu bắt đầu lại từ model cấu hình trong `GEMINI_MODEL` (đặt là
-`gemini-4-hydrogen`). Khi API xác nhận hết quota **ngày** qua `QuotaFailure`
-với `quotaId` chứa `PerDay`, bot lần lượt chuyển xuống:
+`gemini-4-hydrogen`). Bot lần lượt chuyển xuống khi API xác nhận hết quota
+**ngày** qua `QuotaFailure` hoặc khi model tiếp tục trả 503/504 sau retry ngắn:
 
 `gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash-lite → gemini-3.1-flash-lite`.
 
@@ -59,10 +71,21 @@ Bot không ghi nhớ model fallback giữa các yêu cầu. Khi quota của mode
 nhất hồi lại, yêu cầu review kế tiếp dùng lại model đó ngay. Không có polling
 để kiểm tra quota khi không có yêu cầu review, cũng không tự chạy lại job cũ.
 
-Lỗi 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày.
-Model quá tải (503), timeout (504), thiếu quyền hoặc lỗi xác thực sẽ được báo
-bằng comment trên PR có liên kết tới comment yêu cầu; bot dừng thay vì đổi
-model. Nếu hết quota ngày của mọi model, bot báo rõ và không đăng review giả.
+Mỗi model có tối đa 2 lần thử (1 request ban đầu + 1 retry), timeout tối đa
+15 giây/lần, thời gian chờ retry 1–2 giây. Sau lỗi 503/504 hoặc read timeout,
+bot cập nhật comment loading và đăng lý do chuyển sang model kế tiếp.
+Lỗi 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày;
+lỗi xác thực/quyền truy cập hoặc lỗi khác không kích hoạt fallback.
+Nếu mọi model đều lỗi, bot dừng và báo đúng tình trạng; không gọi nhầm là
+“hết quota ngày” khi có model đang quá tải.
+
+Các bước đọc PR, lấy artifact, gọi model và chuyển model dùng chung ngân sách
+xử lý 210 giây, tính từ lúc bắt đầu yêu cầu. Timeout của HTTP/Gemini giảm theo
+thời gian còn lại; không khởi tạo lần gọi model khi còn dưới 5 giây.
+Khi hết ngân sách, bot dừng fallback và đổi comment loading sang hết thời gian.
+Phần thời gian còn lại trước giới hạn Vercel 300 giây dành cho báo trạng thái
+và chi phí xác thực/khởi động. Đây là deadline kiểm tra giữa các bước và timeout
+I/O, không phải cơ chế hủy cứng request đang truyền dữ liệu.
 Review thành công ghi model thực sự đã dùng. Danh sách model là allowlist
 của ứng dụng; quota và chi phí thực tế phụ thuộc cấu hình tài khoản Google.
 
@@ -105,23 +128,25 @@ Production domain phải truy cập được từ GitHub, không yêu cầu đă
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có
 hàng đợi bền vững hoặc tự chạy lại toàn bộ job. Lệnh gọi Gemini có timeout
-60 giây mỗi lần và tối đa 3 lần thử cho lỗi HTTP 500/502/503/504, với thời gian
-chờ tăng dần; HTTP 429 không retry cùng model, chỉ fallback khi xác nhận hết
-quota ngày như trên. Giới hạn function là 300 giây; tác vụ có thể
+tối đa 15 giây/lần và tối đa 2 lần thử; fallback khi hết quota ngày hoặc lỗi
+503/504/timeout như trên. HTTP 429 không retry cùng model. Giới hạn function là 300 giây; tác vụ có thể
 bị ngắt nếu vượt giới hạn hoặc instance dừng. Xem Logs trên Vercel để kiểm tra
 kết quả; HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
-Bot review code tự động trên GitHub Pull Request bằng GitHub Actions và Gemini API (ưu tiên `gemini-4-hydrogen`, Python 3.12).
+Bot review code tự động trên GitHub Pull Request bằng GitHub App và Gemini API (ưu tiên `gemini-4-hydrogen`, Python 3.12).
 
 ## Cấu trúc dự án
 
 ```text
 gemini-pr-reviewer/
 ├── .github/
-│   ├── scripts/
-│   │   └── review.py
-│   └── workflows/
-│       └── gemini-review.yml
+│   └── scripts/
+│       ├── review.py
+│       ├── review_context.py
+│       └── review_progress.py
+├── github-app/
+│   ├── app.py
+│   └── Dockerfile
 ├── .gitignore
 ├── README.md
 └── requirements.txt
@@ -129,15 +154,15 @@ gemini-pr-reviewer/
 
 ## Cài đặt nhanh trong 3 bước
 
-1. **Giải nén & đưa vào repo GitHub**
-   - Copy toàn bộ thư mục `.github/` và file `requirements.txt` vào thư mục gốc (root) của repo cần dùng, sau đó push lên nhánh mặc định (`main`).
-   - *(Hoặc tạo trực tiếp một repo mới từ thư mục này nếu muốn thử nghiệm độc lập.)*
+1. **Deploy GitHub App**
+   - Deploy repo bot lên Vercel theo hướng dẫn ở trên và cấu hình Webhook URL.
+   - Không cần copy workflow review vào các repo muốn được review.
 
-2. **Thêm Secret `GEMINI_API_KEY`**
-   - Vào **Settings → Secrets and variables → Actions → New repository secret**.
-   - Name: `GEMINI_API_KEY`
-   - Secret: API key lấy từ Google AI Studio.
-   - `GITHUB_TOKEN` được GitHub Actions tự cấp sẵn (đã khai báo quyền `pull-requests: write`, `contents: read`, `issues: write` trong workflow).
+2. **Cấu hình và cài App**
+   - Nhập `GEMINI_API_KEY` cùng các biến còn lại trực tiếp trong Vercel.
+   - Cài `gemini-pr-reviewer-huy` vào repo cần review. App tự tạo installation token.
+   - Nếu repo đó từng có workflow review dùng `GITHUB_TOKEN`, hãy tắt/xóa workflow
+     đó để không phát sinh comment từ `github-actions[bot]`.
 
 3. **Kích hoạt review**
    - Mở một Pull Request bất kỳ trên repo.
