@@ -1,4 +1,5 @@
 import unittest
+from html.parser import HTMLParser
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -24,6 +25,21 @@ class ReviewProgressTests(unittest.TestCase):
 
     def progress(self):
         return ReviewProgress("owner/repo", 1, {}, "gemini-4-hydrogen", 456)
+
+    def test_loading_image_avoids_github_muted_background(self):
+        images = []
+
+        class ImageParser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "img":
+                    images.append(dict(attrs))
+
+        ImageParser().feed(self.progress()._body("Waiting", loading=True))
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["src"], ANIMATION_URL)
+        self.assertEqual(images[0]["width"], "192")
+        self.assertNotIn("height", images[0])
+        self.assertNotIn("style", images[0])
 
     def test_one_comment_created_then_updated_without_new_comments(self):
         with self.progress() as progress:
