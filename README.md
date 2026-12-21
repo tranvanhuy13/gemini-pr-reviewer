@@ -26,7 +26,8 @@ Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hi�
 - Đọc diff và đăng **Pull Request Review** với tiêu đề **Gemini Code Review**.
 - Tóm tắt kết quả, thêm nhận xét inline theo dòng/hunk và phân loại `BLOCKER` hoặc `SUGGESTION`.
 - Dùng khối `suggestion` để GitHub hiển thị **Suggested change / Commit suggestions** khi có đề xuất phù hợp.
-- Gửi `REQUEST_CHANGES` khi có `BLOCKER`; nếu không có blocker, gửi `COMMENT`.
+- Gửi `REQUEST_CHANGES` khi có `BLOCKER`; gửi `COMMENT` khi chỉ có `SUGGESTION`.
+- Khi không có nhận xét nào, gửi `APPROVE` kèm phần **Approve — Sẵn sàng để merge**, với điều kiện CI và các quy tắc bảo vệ nhánh được đáp ứng.
 - Ghi model thực tế đã dùng trong kết quả. Khi Gemini lỗi, bot báo trạng thái thay vì tạo review giả.
 
 ### Đọc context của PR và báo cáo CI

@@ -404,8 +404,16 @@ def post_review(
             fallback_comments.append(format_fallback_comment(c))
 
     event = "REQUEST_CHANGES" if has_blocker else "COMMENT"
+    if not review.comments:
+        event = "APPROVE"
 
     summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
+    if event == "APPROVE":
+        summary_parts.append(
+            "\n### ✅ Approve — Sẵn sàng để merge\n\n"
+            "Gwen không phát hiện lỗi hoặc đề xuất cần xử lý trong phạm vi review. "
+            "Code đã sẵn sàng để merge khi các kiểm tra CI và điều kiện bảo vệ nhánh được đáp ứng."
+        )
     if fallback_comments:
         summary_parts.append(
             "\n---\n**Các nhận xét ngoài phạm vi diff hunk (không thể gắn inline):**\n\n"
