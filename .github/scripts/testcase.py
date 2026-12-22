@@ -12,17 +12,24 @@ import requests
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from review import (
-    DEFAULT_GEMINI_MODEL, MODEL_PRIORITY, REVIEW_BUDGET_SECONDS, DailyQuotaExceeded,
+    MODEL_PRIORITY, REVIEW_BUDGET_SECONDS, DailyQuotaExceeded,
     ModelUnavailable, ReviewBudgetExceeded, IncompleteModelResponse, call_gemini_json,
     get_pr_files, get_pr_info, github_headers, request_timeout,
 )
 from review_context import get_artifact_context
 from review_progress import ReviewProgress
-from testcase_context import get_source_context, safe_path
+from testcase_context import (
+    DEFAULT_PROJECT, ProjectConfigurationError, get_project_settings, get_source_context, safe_path,
+)
 from testcase_selection import FocusedContext, compact_ci, eligible_changes, focused_description, is_test
 
 logger = logging.getLogger(__name__)
 MAX_MODEL_CALLS = 3
+DEFAULT_TESTCASE_MODEL = "gemini-3.5-flash-lite"
+TESTCASE_MODEL_PRIORITY = (DEFAULT_TESTCASE_MODEL, "gemini-3.1-flash-lite") + tuple(
+    model for model in MODEL_PRIORITY if model not in {DEFAULT_TESTCASE_MODEL, "gemini-3.1-flash-lite"}
+)
+TESTCASE_TIMEOUT_MS = 45_000
 
 SYSTEM_PROMPT = """Đề xuất tối đa 3 testcase Python tối thiểu, trả JSON đúng schema.
 Chỉ xét candidates và changed_lines. Fragment có số dòng gốc; không đoán code đã lược bỏ.
@@ -68,7 +75,8 @@ class TestcaseResult(BaseModel):
     context_requests: list[ContextRequest] = Field(default_factory=list, max_length=3)
 
 
-def validate_proposals(result, source, description, hunks, *, original_description=None):
+def validate_proposals(result, source, description, hunks, *, original_description=None, project=None):
+    project = project or DEFAULT_PROJECT
     accepted = []
     reasons = list(result.limitations)
     paths = set()
@@ -83,7 +91,8 @@ def validate_proposals(result, source, description, hunks, *, original_descripti
                     or (test.contract_source == "pr_description" and original_description is not None
                         and test.contract_excerpt not in original_description)):
                 raise ValueError("Không đối chiếu được nguồn contract")
-            if test.test_path in paths or test.test_path in source:
+            repository_test_path = project["test_root"] + "/" + test.test_path.split("/")[-1]
+            if repository_test_path in paths or repository_test_path in source:
                 raise ValueError("Đường dẫn test bị trùng hoặc đã tồn tại")
             tree = ast.parse(test.test_code)
             modules = {path[:-3].replace("/", ".").removesuffix(".__init__")
@@ -102,7 +111,7 @@ def validate_proposals(result, source, description, hunks, *, original_descripti
                 raise ValueError("Không tìm thấy test function")
             # Syntax/shape checks are only a filter, never execution evidence.
             accepted.append(test)
-            paths.add(test.test_path)
+            paths.add(repository_test_path)
         except (ValueError, SyntaxError) as exc:
             reasons.append(f"Bỏ qua một test đề xuất: {exc}")
     return TestcaseResult(tests=accepted, limitations=reasons[:10])
@@ -118,23 +127,32 @@ def fence(value):
     return f"{delimiter}python\n{value}\n{delimiter}"
 
 
-def format_result(result, sha, model, artifacts, source_notes, stale=False):
+def format_result(result, sha, model, artifacts, source_notes, stale=False, project=None, status=None):
+    project = project or DEFAULT_PROJECT
     body = ["### 🧪 Gwen — Testcase", "**Test đề xuất — chưa chạy.**",
             f"Commit: `{sha}` · Model: `{model}`",
             f"Context CI: {len(artifacts['reports'])} artifact report(s) của head đã xét."]
     if stale:
         body.append("⚠️ **Commit cũ (stale): PR đã đổi head.** Gọi lại `@gwen tc` cho commit mới.")
     if not result.tests:
-        body.append("Chưa đủ cơ sở để đưa ra test tái hiện lỗi hành vi.")
+        body.append({"no_candidates": "Không có thay đổi Python phù hợp sau tiền xử lý; chưa gọi model.",
+                     "validation_rejected": "Đề xuất model không vượt qua validation; chưa có test hợp lệ."}.get(
+                         status, "Chưa đủ cơ sở để đưa ra test tái hiện lỗi hành vi."))
     for index, test in enumerate(result.tests, 1):
-        command = (f"python -m pytest {test.test_path} -q" if test.framework == "pytest"
-                   else f"python -m unittest discover -s tests -p {test.test_path.split('/')[-1]}")
+        repository_test_path = project["test_root"] + "/" + test.test_path.split("/")[-1]
+        relative_test_root = (project["test_root"] if project["working_directory"] == "."
+                              else project["test_root"][len(project["working_directory"]) + 1:])
+        relative_test_path = relative_test_root + "/" + test.test_path.split("/")[-1]
+        command = (f"python -m pytest {relative_test_path} -q" if test.framework == "pytest"
+                   else f"python -m unittest discover -s {relative_test_root} -p {test.test_path.split('/')[-1]}")
+        directory_note = ("" if project["working_directory"] == "." else
+                          f" Từ thư mục `{project['working_directory']}`, chạy lệnh bên dưới.")
         section = [
             f"#### {index}. {text(test.path)}:{test.line}", text(test.explanation),
             f"**Kỳ vọng:** {text(test.expected)}",
             f"**Nguồn contract:** {text(test.contract_source)} tại `{sha}`",
             f"<blockquote>{text(test.contract_excerpt)}</blockquote>",
-            f"Lưu thành `{test.test_path}` rồi chạy `{command}`.", fence(test.test_code),
+            f"Lưu thành `{repository_test_path}`.{directory_note} Chạy `{command}`.", fence(test.test_code),
         ]
         if test.assumptions:
             section.append("Giả định: " + text("; ".join(test.assumptions)))
@@ -170,7 +188,7 @@ def usage_note(usage):
             "Test hợp lệ ở đây chỉ là đề xuất qua validation, chưa được chạy.</sub>")
 
 
-def run_pr_testcase(repo, pr_number, github_token, api_key, model=DEFAULT_GEMINI_MODEL,
+def run_pr_testcase(repo, pr_number, github_token, api_key, model=DEFAULT_TESTCASE_MODEL,
                     request_comment_id=None):
     deadline = time.monotonic() + REVIEW_BUDGET_SECONDS
     usage: dict = {"calls": [], "model_calls": 0}
@@ -200,6 +218,8 @@ def run_pr_testcase(repo, pr_number, github_token, api_key, model=DEFAULT_GEMINI
 
 
 def testcase_failure(exc, model):
+    if isinstance(exc, ProjectConfigurationError):
+        return {"status": "configuration_error"}, "❌ **Chưa sinh được testcase:** kiểm tra cấu hình đường dẫn `.gwen.json` và model `GEMINI_TESTCASE_MODEL`; cấu hình không hợp lệ."
     if isinstance(exc, ReviewBudgetExceeded):
         return {"status": "budget_exhausted"}, "⏱️ **Testcase đã dừng vì hết thời gian xử lý.** Chưa sinh được test."
     if isinstance(exc, ModelUnavailable):
@@ -228,9 +248,12 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
     artifacts = get_artifact_context(repo, pr, headers)
     ci = compact_ci(artifacts, sha, (pr["head"].get("repo") or {}).get("full_name", ""))
     eligible, excluded = eligible_changes(files, ci)
+    project = get_project_settings(pr, headers, deadline - 20) if eligible else dict(DEFAULT_PROJECT)
+    if project["source_root"] != ".":
+        eligible = [file for file in eligible if file["filename"].startswith(project["source_root"] + "/")]
     usage["excluded_static_lines"] = excluded
     context_files = eligible + [file for file in files if is_test(file.get("filename", ""))]
-    source = get_source_context(pr, context_files, headers, deadline - 20) if eligible else {"files": {}, "notes": []}
+    source = get_source_context(pr, context_files, headers, deadline - 20, project) if eligible else {"files": {}, "notes": []}
     focus = FocusedContext(source, eligible, ci)
     usage["candidate_count"] = len(focus.candidates)
     usage["loaded_source_chars"] = sum(map(len, source["files"].values()))
@@ -242,24 +265,31 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
         focus.notes.append("PR description reduced to complete relevant paragraphs; some requirements may be omitted")
     result = TestcaseResult(limitations=["Không có symbol Python phù hợp còn lại sau tiền xử lý; chưa gọi model."])
     used_model = model
+    status = "no_candidates"
     if focus.candidates:
-        candidates = iter(MODEL_PRIORITY[MODEL_PRIORITY.index(model):])
+        if model not in MODEL_PRIORITY:
+            raise ProjectConfigurationError("Unsupported GEMINI_TESTCASE_MODEL")
+        candidates = iter((model,) + tuple(item for item in TESTCASE_MODEL_PRIORITY if item != model))
         candidate: str | None = next(candidates)
         enriched = False
         received = False
+        last_error = None
         while candidate is not None and usage["model_calls"] < MAX_MODEL_CALLS:
             if request_timeout(deadline - 20, REVIEW_BUDGET_SECONDS) < 5:
                 raise ReviewBudgetExceeded()
-            prompt = json.dumps(focus.payload(sha, pr.get("title") or "", description), ensure_ascii=False)
+            payload = focus.payload(sha, pr.get("title") or "", description)
+            payload["project_paths"] = project
+            prompt = json.dumps(payload, ensure_ascii=False)
             usage["selected_source_chars"] = sum(len(item["text"]) for item in focus.fragments)
             usage["prompt_chars"] = len(prompt)
             progress.phase(f"Đang chờ `{candidate}` sinh test đề xuất; không thực thi code PR.")
             usage["model_calls"] += 1
             used_model = candidate
+            received = False
             try:
                 result = call_gemini_json(api_key, prompt,
                                           SYSTEM_PROMPT, TestcaseResult, candidate, deadline - 20,
-                                          usage=usage, attempts=1)
+                                          usage=usage, attempts=1, timeout_ms=TESTCASE_TIMEOUT_MS)
                 used_model = candidate
                 received = True
                 if (not result.tests and result.context_requests and not enriched
@@ -272,10 +302,16 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
                     result.limitations.append("Context được yêu cầu chưa có hoặc đã hết lượt bổ sung; không đoán test.")
                 break
             except DailyQuotaExceeded:
+                last_error = ModelUnavailable(candidate, "daily_quota_exhausted", 429)
                 candidate = next(candidates, None)
             except ModelUnavailable as exc:
-                if exc.reason == "timeout" or exc.http_status in (503, 504):
+                last_error = exc
+                if exc.reason == "timeout" or exc.http_status in (429, 500, 502, 503, 504, 404):
                     candidate = next(candidates, None)
+                    if candidate and usage["model_calls"] < MAX_MODEL_CALLS and exc.http_status != 404:
+                        delay = min(2, usage["model_calls"])
+                        request_timeout(deadline - 20 - delay, REVIEW_BUDGET_SECONDS)
+                        time.sleep(delay)
                 else:
                     raise
             if candidate is None:
@@ -283,20 +319,23 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
         else:
             result.limitations.append("Đã dùng hết ngân sách lượt gọi model, gồm cả fallback/bổ sung context.")
         if not received:
-            result = TestcaseResult(limitations=["Chưa nhận được phản hồi model khả dụng trong ngân sách lượt gọi."])
+            raise last_error or ModelUnavailable(used_model, "no_response")
         hunks: dict[str, list[set[int]]] = {}
         for item in focus.candidates:
             hunks.setdefault(item["path"], []).append(set(item["changed_lines"]))
+        proposed = len(result.tests)
         result = validate_proposals(result, focus.validation_files(), description, hunks,
-                                    original_description=original_description)
+                                    original_description=original_description, project=project)
+        status = "testcase_generated" if result.tests else ("validation_rejected" if proposed else "no_proposals")
     usage["selected_source_chars"] = sum(len(item["text"]) for item in focus.fragments)
     metrics = usage_summary(usage, len(result.tests))
     current = get_pr_info(repo, number, headers, deadline)
     stale = (current["head"]["sha"] != sha
              or (current["head"].get("repo") or {}).get("id") != (pr["head"].get("repo") or {}).get("id"))
-    body = format_result(result, sha, used_model, artifacts, focus.notes + ci["notes"], stale) + usage_note(metrics)
+    body = format_result(result, sha, used_model, artifacts, focus.notes + ci["notes"], stale,
+                         project, status) + usage_note(metrics)
     if comment_id:
         body += f"\n\n[Yêu cầu testcase](https://github.com/{repo}/pull/{number}#issuecomment-{comment_id})"
     progress.publish(body, timeout=request_timeout(deadline, 15))
-    return {"status": "testcase_generated", "model": used_model, "head_sha": sha,
+    return {"status": status, "model": used_model, "head_sha": sha,
             "stale": stale, "test_count": len(result.tests), "usage": metrics}

@@ -13,7 +13,7 @@ import testcase
 
 class GeminiRetryTests(unittest.TestCase):
     def run_with_statuses(self, statuses, daily_quota=False, deadline=None, schema=None, payload=None,
-                          reject_additional_properties=False):
+                          reject_additional_properties=False, timeout_ms=review.MODEL_TIMEOUT_MS):
         calls = []
         self.calls = calls
         original_client = genai.Client
@@ -64,12 +64,19 @@ class GeminiRetryTests(unittest.TestCase):
             if schema is not None:
                 result = review.call_gemini_json(
                     "test-key", "Test PR", testcase.SYSTEM_PROMPT, schema, deadline=deadline,
+                    timeout_ms=timeout_ms,
                 )
             else:
                 result = review.call_gemini_review(
                     "test-key", "Test PR", "", "+ changed line", "gemini-4-hydrogen", deadline=deadline,
                 )
         return result, len(calls)
+
+    def test_testcase_timeout_reaches_sdk_without_changing_review_default(self):
+        self.run_with_statuses([200], schema=testcase.TestcaseResult, payload={"tests": []}, timeout_ms=45_000)
+        self.assertEqual(self.timeout_ms, 45_000)
+        self.run_with_statuses([200])
+        self.assertEqual(self.timeout_ms, 15_000)
 
     def test_review_sends_zero_temperature_and_boundary_checklist(self):
         self.run_with_statuses([200])

@@ -47,6 +47,24 @@ Phần đọc source vẫn có giới hạn 20 file, 100 KB/file, tổng 60.000 
 
 Mặc định các candidate được gộp trong một lượt sinh test. Nếu model trả `tests` rỗng và chỉ rõ `context_requests` trong danh mục symbol đã đọc, bot bổ sung context đúng symbol đó rồi thử thêm một lần. Không đọc URL hoặc file tùy ý theo yêu cầu model, không tự gọi model sửa test bị validation loại. Tổng tối đa 3 lượt gọi cho mỗi yêu cầu testcase, tính chung fallback và lượt bổ sung; mỗi lượt testcase tắt retry SDK và automatic continuation (với SDK hỗ trợ) để tránh tăng số request ngoài ngân sách. Phản hồi `CONTINUATION`/`MAX_TOKENS` được báo chưa hoàn tất, không công bố test dở dang. Luồng review thường giữ retry/fallback hiện có.
 
+Testcase dùng biến riêng `GEMINI_TESTCASE_MODEL`, mặc định `gemini-3.5-flash-lite`, tiếp theo `gemini-3.1-flash-lite`, rồi các model còn lại trong allowlist. Model cấu hình luôn được thử trước. Mỗi lượt chờ tối đa 45 giây, giảm theo thời gian còn lại của job; vẫn tối đa 3 request, không thử hết danh sách bằng mọi giá. Lỗi timeout, HTTP 429/500/502/503/504 hoặc model không tồn tại cho phép chuyển model, chờ 1–2 giây giữa các lượt lỗi tạm thời; quota ngày và model không tồn tại chuyển ngay. Fallback 429 không đồng nghĩa quota ngày đã hết hay quota của project được tăng. Lỗi xác thực/quyền và lỗi schema không chuyển model.
+
+Nếu mọi lượt đều thất bại, comment báo model/HTTP/lý do và trạng thái `unavailable`, không báo thiếu contract hoặc thành công với 0 test. Các kết quả `no_candidates`, `no_proposals`, `validation_rejected`, `configuration_error` được phân biệt trong log/outcome. Đổi thứ tự model không bảo đảm provider luôn khả dụng.
+
+Với monorepo như backend ở `django-backend`, thêm `.gwen.json` tại gốc repo đích:
+
+```json
+{
+  "testcase": {
+    "working_directory": "django-backend",
+    "source_root": "django-backend",
+    "test_root": "django-backend/tests"
+  }
+}
+```
+
+Các đường dẫn tính từ gốc repository; source/test root phải nằm trong working directory. Mặc định cả source root và working directory là gốc repo, test root là `tests`. Nếu chỉ đặt working directory, hai root mặc định theo thư mục đó. Bot đọc cấu hình đúng head SHA, giới hạn kích thước, chỉ nhận ba khóa đường dẫn, từ chối traversal/URL/lệnh hoặc cấu hình lỗi. Chỉ HTTP 404 mới dùng mặc định; lỗi quyền/mạng không bị coi là không có cấu hình. Import tuyệt đối cục bộ được đọc dưới source root; test liên quan được tìm trong test root. Comment ghi đường dẫn lưu từ gốc repo và thư mục chạy tương ứng. Người dùng chuẩn bị dependencies và đưa source root lên Python import path nếu dự án cần; bot không cài dependencies hoặc chạy code PR. Cấu hình này chỉ áp dụng phần Python, chưa bổ sung sinh test React/TypeScript.
+
 Chưa hỗ trợ đầy đủ import động, cấu trúc package/fixture phức tạp, thay đổi chỉ xóa code hoặc ngôn ngữ khác. Khi thiếu context/contract, bot nêu giới hạn thay vì đoán. Test sinh ra tối đa 10.000 ký tự/test.
 
 ### Tiền xử lý bằng CI
@@ -146,6 +164,7 @@ Cấu hình các biến môi trường cho Production/Preview:
 | --- | --- |
 | `GEMINI_API_KEY` | API key từ Google AI Studio |
 | `GEMINI_MODEL` | Model ưu tiên; mặc định `gemini-4-hydrogen` |
+| `GEMINI_TESTCASE_MODEL` | Model ưu tiên riêng cho `tc`/`test`/`testcase`; mặc định `gemini-3.5-flash-lite`, phải thuộc allowlist |
 | `ALLOWED_USERS` | Danh sách GitHub login được gọi bot, cách nhau bằng dấu phẩy; mặc định `tranvanhuy13` |
 | `GITHUB_APP_ID` | ID của GitHub App đang sử dụng |
 | `GITHUB_WEBHOOK_SECRET` | Secret trùng cấu hình webhook GitHub App |
@@ -192,6 +211,8 @@ Script chạy cả ba công cụ kể cả khi một check thất bại, trả e
 Mỗi yêu cầu testcase ghi metrics JSON trong log: số candidate/dòng CI đã loại, ký tự source đã đọc/đã chọn, kích thước CI trước/sau chuẩn hóa, số lượt gọi model, thời gian từng lượt và token input/output/thinking/total do API báo. Tổng token đã biết cộng mọi lượt, gồm cả bổ sung và fallback; lượt lỗi thiếu metadata khiến `usage_complete=false`, không được coi là miễn phí. `tokens_per_accepted_proposal` chỉ tính khi có đủ metadata và ít nhất một test qua validation; đây chưa phải chi phí/test chạy thành công. Comment kết quả có bản tóm tắt gọn, không thêm comment metrics riêng. Test fixture kiểm tra giảm context; chưa có kết luận mức tiết kiệm quota thực tế trên project.
 
 Schema gửi qua `response_schema` được chuyển đổi riêng khỏi model Pydantic dùng để validate kết quả. Gemini Developer API đã trả HTTP 400 với `additional_properties` do `extra="forbid"` sinh ra, dù SDK vẫn serialize được. Adapter loại trường đó khỏi schema gửi đi ở cả object ngoài và object lồng nhau; ứng dụng vẫn dùng model gốc để chặn field thừa, đường dẫn sai và giới hạn kích thước. Regression tests chạy qua SDK thật với HTTP transport giả lập từ chối đúng field gây lỗi, rồi đi hết luồng source → kết quả model không rỗng → validation → một comment cuối. Chúng không gọi Gemini trực tiếp.
+
+Để kiểm tra khả năng sinh test với Gemini thật, cung cấp `GEMINI_API_KEY` qua môi trường và chạy `python scripts/smoke_testcase.py` (tùy chọn `GEMINI_TESTCASE_MODEL`). Script gửi đúng một request với fixture lỗi chia nguyên nhỏ, dùng prompt/schema/validation thật, không thực thi test hoặc truy cập GitHub, không in key/payload. Kết quả JSON gồm trạng thái, số đề xuất qua validation và usage; exit 0 chỉ khi có đề xuất hợp lệ về cấu trúc, chưa chứng minh test thực thi đúng. Lượt này tiêu thụ quota API; script không được chạy tự động trong CI.
 
 Cấu trúc chính:
 
