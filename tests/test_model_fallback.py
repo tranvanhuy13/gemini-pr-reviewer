@@ -1,6 +1,9 @@
+import json
 import unittest
 from unittest.mock import patch
 
+import httpx
+from google import genai
 from google.genai import errors
 
 import app
@@ -182,9 +185,60 @@ class ModelFallbackTests(unittest.TestCase):
 
     def test_unknown_model_is_rejected_before_gemini(self):
         with patch.object(review, "call_gemini_review") as call:
-            with self.assertRaises(ValueError):
-                self.run_review("unknown-model")
+            result = self.run_review("unknown-model")
+        self.assertEqual(result["reason"], "cost_guard")
         call.assert_not_called()
+
+    def test_invalid_response_falls_back_without_posting_partial_review(self):
+        for reason in ("invalid_response", "incomplete_response"):
+            with self.subTest(reason=reason), patch.object(review, "call_gemini_review", side_effect=[
+                review.ModelUnavailable(review.MODEL_PRIORITY[0], reason),
+                review.ReviewResult(summary="Complete review"),
+            ]) as call:
+                result = self.run_review()
+            self.assertEqual(result["model"], review.MODEL_PRIORITY[1])
+            self.assertEqual(call.call_count, 2)
+        self.assertEqual(self.mocks["post_review"].call_count, 2)
+
+    def test_all_invalid_responses_leave_reason_and_do_not_post_review(self):
+        with patch.object(review, "call_gemini_review", side_effect=[
+            review.ModelUnavailable(model, "invalid_response") for model in review.MODEL_PRIORITY
+        ]):
+            result = self.run_review()
+        self.assertEqual(result["reason"], "invalid_response")
+        self.assertIn("JSON", result["message"])
+        self.assertNotIn("timeout cục bộ", result["message"])
+        self.mocks["post_review"].assert_not_called()
+
+    def test_unterminated_sdk_response_reaches_next_model_and_posts_only_complete_review(self):
+        original_client = genai.Client
+        requests_sent = []
+
+        def respond(request):
+            requests_sent.append(request)
+            text = ('{"summary": "unfinished' if len(requests_sent) == 1 else
+                    json.dumps({"summary": "Complete review", "comments": []}))
+            return httpx.Response(200, json={"candidates": [{
+                "content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP",
+            }]})
+
+        def client(**kwargs):
+            kwargs["http_options"].httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return original_client(**kwargs)
+
+        with patch.object(review.genai, "Client", side_effect=client), self.assertLogs(
+            "review", level="WARNING",
+        ) as logs:
+            result = self.run_review()
+        self.assertEqual(result["model"], review.MODEL_PRIORITY[1])
+        self.assertEqual(len(requests_sent), 2)
+        self.assertIn(review.MODEL_PRIORITY[0], str(requests_sent[0].url))
+        self.assertIn(review.MODEL_PRIORITY[1], str(requests_sent[1].url))
+        self.mocks["post_review"].assert_called_once()
+        posted_review = self.mocks["post_review"].call_args.args[4]
+        self.assertIn("Complete review", posted_review.summary)
+        self.assertNotIn("unfinished", posted_review.summary)
+        self.assertTrue(any("invalid_response" in line for line in logs.output))
 
     def test_next_request_returns_to_strongest_model(self):
         with patch.object(review, "call_gemini_review", side_effect=[

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import sys
@@ -9,11 +10,13 @@ import httpx
 import requests
 from google import genai
 from google.genai import errors, types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from review_context import get_artifact_context
 from review_progress import ReviewProgress
 from review_model_state import ModelState
+
+logger = logging.getLogger(__name__)
 
 try:
     import httpx2
@@ -47,6 +50,14 @@ class ReviewBudgetExceeded(Exception):
 
 
 class IncompleteModelResponse(ValueError):
+    pass
+
+
+class InvalidModelResponse(ValueError):
+    pass
+
+
+class CostGuardError(ValueError):
     pass
 
 
@@ -163,13 +174,13 @@ Quy tắc bắt buộc:
 def enforce_zero_cost_guard(model: str, diff_text: str) -> None:
     """Chặn model trả phí và vượt ngưỡng token trước khi gọi Gemini API."""
     if model not in ALLOWED_FREE_MODELS:
-        raise ValueError(
+        raise CostGuardError(
             f"[COST_GUARD] Chặn model '{model}': không nằm trong danh sách Free Tier cho phép "
             f"({', '.join(sorted(ALLOWED_FREE_MODELS))})."
         )
     est_tokens = len(diff_text) // 3
     if est_tokens > MAX_EST_INPUT_TOKENS:
-        raise ValueError(
+        raise CostGuardError(
             f"[COST_GUARD] Diff quá lớn (~{est_tokens} tokens > {MAX_EST_INPUT_TOKENS}). "
             "Dừng an toàn để bảo vệ hạn mức miễn phí."
         )
@@ -323,6 +334,11 @@ def call_gemini_review(
             if exc.http_status != 503 or attempt or request_timeout(model_deadline, 120) < 7:
                 raise
             time.sleep(2)
+        except (IncompleteModelResponse, InvalidModelResponse, json.JSONDecodeError, ValidationError) as exc:
+            reason = "incomplete_response" if isinstance(exc, IncompleteModelResponse) else "invalid_response"
+            logger.warning("Review response rejected model=%s reason=%s error_type=%s",
+                           model, reason, type(exc).__name__)
+            raise ModelUnavailable(model, reason) from exc
     raise AssertionError("unreachable")
 
 
@@ -350,7 +366,7 @@ def call_gemini_json(
     if usage is not None:
         usage.setdefault("calls", []).append(record)
     extra_config: dict[str, Any] = {}
-    if usage is not None and "automatic_continuation" in types.GenerateContentConfig.model_fields:
+    if (usage is not None or schema is ReviewResult) and "automatic_continuation" in types.GenerateContentConfig.model_fields:
         extra_config["automatic_continuation"] = False
     client = genai.Client(
         api_key=api_key,
@@ -385,9 +401,13 @@ def call_gemini_json(
                 if type(value) is int and value >= 0:
                     record[key] = value
         record["status"] = "response_received"
-        if usage is not None and response.candidates:
+        if (usage is not None or schema is ReviewResult) and response.candidates:
             finish = response.candidates[0].finish_reason
-            if getattr(finish, "value", finish) in {"CONTINUATION", "MAX_TOKENS"}:
+            finish_name = getattr(finish, "value", finish)
+            if schema is ReviewResult:
+                logger.info("Review response model=%s finish_reason=%s output_tokens=%s thinking_tokens=%s",
+                            model, getattr(finish, "value", finish), record["output_tokens"], record["thinking_tokens"])
+            if finish_name in {"CONTINUATION", "MAX_TOKENS"} or (schema is ReviewResult and finish_name != "STOP"):
                 record["status"] = "incomplete"
                 raise IncompleteModelResponse(str(finish))
     except (httpx.TimeoutException, Httpx2Timeout) as exc:
@@ -411,8 +431,12 @@ def call_gemini_json(
         record["duration_ms"] = round((time.monotonic() - started) * 1000)
         client.close()
 
+    if schema is ReviewResult and (not response.candidates or not (response.text or "").strip()):
+        raise IncompleteModelResponse("EMPTY_RESPONSE")
     raw_text = strip_markdown_fences(response.text or "{}")
     data = json.loads(raw_text)
+    if schema is ReviewResult and (not isinstance(data, dict) or not {"summary", "comments"} <= data.keys()):
+        raise InvalidModelResponse("Missing required review fields")
     result = schema.model_validate(data)
     record["status"] = "validated"
     return result
@@ -588,6 +612,9 @@ def run_pr_review(
             )
         except ReviewBudgetExceeded:
             result = {"status": "budget_exhausted"}
+        except CostGuardError as exc:
+            logger.warning("Review cost guard repo=%s pr=%s", repo, pr_number)
+            result = {"status": "unavailable", "reason": "cost_guard", "message": str(exc)}
         progress.finish(result)
         return result
 
@@ -645,7 +672,7 @@ def _run_pr_review(
                 else:
                     message = (
                         "Không có model khả dụng: các model đã thử đang quá tải, timeout "
-                        "hoặc hết quota ngày. Chưa có review được đăng."
+                        "hoặc hết quota ngày, hoặc phản hồi không hợp lệ/chưa hoàn tất. Chưa có review được đăng."
                     )
             progress.phase(message)
             continue
@@ -660,10 +687,15 @@ def _run_pr_review(
                 "authentication_error": "không xác thực được API key",
                 "access_denied": "chưa được cấp quyền truy cập",
                 "api_error": "gặp lỗi API",
+                "invalid_response": "trả phản hồi JSON không hợp lệ hoặc sai cấu trúc review",
+                "incomplete_response": "trả phản hồi chưa hoàn tất hoặc rỗng",
             }
-            detail = f"HTTP {exc.http_status}" if exc.http_status is not None else "timeout cục bộ"
+            detail = (f"HTTP {exc.http_status}" if exc.http_status is not None else
+                      "timeout cục bộ" if exc.reason == "timeout" else exc.reason)
             message = f"`{candidate}` {descriptions[exc.reason]} ({detail}). "
-            if (exc.http_status in (503, 504) or exc.reason == "timeout") and index + 1 < len(candidates):
+            if (exc.http_status in (503, 504) or exc.reason in {
+                "timeout", "invalid_response", "incomplete_response",
+            }) and index + 1 < len(candidates):
                 message += ("đang chuyển xuống "
                             f"`{candidates[index + 1]}` để tiếp tục review.")
                 progress.phase(message)
@@ -725,7 +757,7 @@ def main() -> None:
             gemini_api_key=gemini_api_key,
             request_comment_id=int(comment_id) if comment_id.isdigit() else None,
         )
-    except ValueError as guard_err:
+    except CostGuardError as guard_err:
         print(str(guard_err))
         sys.exit(0)
 

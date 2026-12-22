@@ -13,7 +13,8 @@ import testcase
 
 class GeminiRetryTests(unittest.TestCase):
     def run_with_statuses(self, statuses, daily_quota=False, deadline=None, schema=None, payload=None,
-                          reject_additional_properties=False, timeout_ms=review.MODEL_TIMEOUT_MS):
+                          reject_additional_properties=False, timeout_ms=review.MODEL_TIMEOUT_MS,
+                          response_text=None, finish_reason="STOP", no_candidates=False):
         calls = []
         self.calls = calls
         original_client = genai.Client
@@ -45,9 +46,13 @@ class GeminiRetryTests(unittest.TestCase):
                     }]
                 return httpx.Response(status, json={"error": error})
             result = json.dumps(payload if payload is not None else {"summary": "Reviewed", "comments": []})
+            if response_text is not None:
+                result = response_text
+            if no_candidates:
+                return httpx.Response(200, json={"candidates": []})
             return httpx.Response(200, json={"candidates": [{
                 "content": {"role": "model", "parts": [{"text": result}]},
-                "finishReason": "STOP",
+                "finishReason": finish_reason,
             }]})
 
         def make_client(**kwargs):
@@ -192,6 +197,32 @@ class GeminiRetryTests(unittest.TestCase):
         with self.assertRaises(review.ModelUnavailable):
             self.run_with_statuses([504])
         self.assertEqual(len(self.calls), 1)
+
+    def test_unterminated_review_json_is_classified_without_retry_or_content_leak(self):
+        with self.assertRaises(review.ModelUnavailable) as caught:
+            self.run_with_statuses([200], response_text='{"summary": "PRIVATE_SOURCE')
+        self.assertEqual(caught.exception.reason, "invalid_response")
+        self.assertNotIn("PRIVATE_SOURCE", str(caught.exception))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_invalid_review_structure_is_classified(self):
+        for payload in ({"summary": "Missing comments"}, {}, {"summary": "OK", "comments": "wrong"}, []):
+            with self.subTest(payload=payload), self.assertRaises(review.ModelUnavailable) as caught:
+                self.run_with_statuses([200], payload=payload)
+            self.assertEqual(caught.exception.reason, "invalid_response")
+
+    def test_incomplete_review_is_rejected_even_if_json_is_valid(self):
+        for finish in ("MAX_TOKENS", "CONTINUATION", "SAFETY"):
+            with self.subTest(finish=finish), self.assertRaises(review.ModelUnavailable) as caught:
+                self.run_with_statuses([200], finish_reason=finish)
+            self.assertEqual(caught.exception.reason, "incomplete_response")
+            self.assertEqual(len(self.calls), 1)
+
+    def test_empty_review_does_not_become_an_approval(self):
+        for kwargs in ({"response_text": ""}, {"response_text": "   "}, {"no_candidates": True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(review.ModelUnavailable) as caught:
+                self.run_with_statuses([200], **kwargs)
+            self.assertEqual(caught.exception.reason, "incomplete_response")
 
     def test_insufficient_budget_does_not_call_model(self):
         with patch.object(review.time, "monotonic", return_value=100), patch.object(review.genai, "Client") as client:

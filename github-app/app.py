@@ -9,7 +9,7 @@ import jwt
 import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 
-from review import DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
+from review import CostGuardError, DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
 from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -113,7 +113,7 @@ def _handle_review_job(
             "Kết quả review %s#%s sau %.1fs -> %s",
             repo, pr_number, time.monotonic() - started, result,
         )
-    except ValueError as guard_err:
+    except CostGuardError as guard_err:
         logger.warning("Cost guard chặn job %s#%s: %s", repo, pr_number, guard_err)
     except Exception:
         logger.exception("Lỗi khi xử lý review %s#%s", repo, pr_number)
