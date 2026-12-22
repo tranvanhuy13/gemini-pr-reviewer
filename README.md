@@ -133,9 +133,11 @@ gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash
 
 Thông báo timeout, quá tải và chuyển model được cập nhật ngay trong cùng một comment tiến trình, thay thế trạng thái trước đó; bot không đăng thêm comment riêng cho từng lần fallback. Nếu thất bại, comment này giữ lý do cuối cùng.
 
-Mỗi model có tối đa 2 lần thử, timeout tối đa 15 giây/lần, chờ retry 1–2 giây. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
+Với lệnh review, mỗi model có ngân sách chung tối đa 120 giây, bao gồm retry. Timeout cục bộ hoặc HTTP 504 chuyển sang model tiếp theo ngay, không gọi lại cùng model. Chỉ HTTP 503 được retry một lần sau 2 giây trong ngân sách còn lại. Timeout thực tế giảm theo thời gian còn lại và chừa một khoảng đệm nhỏ trước deadline. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
 
-Bot không ghi nhớ model fallback giữa các yêu cầu, không polling quota và không tự chạy lại yêu cầu cũ. Danh sách model là allowlist của ứng dụng; khả năng truy cập, quota và chi phí phụ thuộc tài khoản Google.
+Khi cấu hình Redis REST, lệnh review ưu tiên model mạnh nhất từ `GEMINI_MODEL` trở xuống chưa bị tạm bỏ qua: quá tải 503 nghỉ 5 phút, timeout nghỉ 2 phút, hết quota ngày nghỉ 1 giờ rồi kiểm tra lại bằng yêu cầu review thực tế (API hiện chưa cung cấp giờ reset qua parser). Không dùng cron/probe định kỳ và không tự chạy lại yêu cầu cũ. Khi hết thời gian nghỉ, một request được thử phục hồi model; các request đồng thời chuyển xuống model tiếp theo. Khóa thử phục hồi tự hết hạn sau 135 giây nếu instance dừng. Nếu tất cả model đang nghỉ hoặc đang được thử phục hồi, bot báo để gọi lại sau.
+
+Trạng thái được lưu chung giữa các instance, tách theo API key, namespace và `VERCEL_ENV`. Đây là trạng thái quan sát gần nhất, không bảo đảm model sẽ khả dụng ở lần gọi kế tiếp. Nếu Redis chưa được cấu hình hoặc gặp lỗi, review tiếp tục fallback thông thường từ model ưu tiên; không có bộ nhớ cooldown dùng chung trong trường hợp đó. Lệnh testcase không dùng trạng thái này. Danh sách model là allowlist của ứng dụng; khả năng truy cập, quota và chi phí phụ thuộc tài khoản Google.
 
 ## Cài đặt và triển khai
 
@@ -164,6 +166,9 @@ Cấu hình các biến môi trường cho Production/Preview:
 | --- | --- |
 | `GEMINI_API_KEY` | API key từ Google AI Studio |
 | `GEMINI_MODEL` | Model ưu tiên; mặc định `gemini-4-hydrogen` |
+| `UPSTASH_REDIS_REST_URL` | Tùy chọn: HTTPS REST URL của Redis dùng chung cho trạng thái model review |
+| `UPSTASH_REDIS_REST_TOKEN` | Token có quyền đọc/ghi và EVAL của Redis REST; chỉ lưu trong biến môi trường server |
+| `REVIEW_MODEL_STATE_NAMESPACE` | Tùy chọn: mặc định `gwen-review`; dùng cùng namespace cho các deployment cùng quota, khác namespace cho các project/quota khác nhau |
 | `GEMINI_TESTCASE_MODEL` | Model ưu tiên riêng cho `tc`/`test`/`testcase`; mặc định `gemini-3.5-flash-lite`, phải thuộc allowlist |
 | `ALLOWED_USERS` | Danh sách GitHub login được gọi bot, cách nhau bằng dấu phẩy; mặc định `tranvanhuy13` |
 | `GITHUB_APP_ID` | ID của GitHub App đang sử dụng |
@@ -188,7 +193,9 @@ Repo này chỉ chạy review qua GitHub App, không còn workflow review GitHub
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có hàng đợi bền vững hay cơ chế tự chạy lại toàn bộ job. HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
-Đọc PR, lấy artifact và gọi/chuyển model dùng chung ngân sách 210 giây. Timeout I/O giảm theo thời gian còn lại; không bắt đầu gọi model khi còn dưới 5 giây. Function Vercel có giới hạn 300 giây; cleanup comment có ngân sách riêng 12 giây. Instance dừng đột ngột có thể để lại comment trạng thái cũ; không có job nền cập nhật sau khi instance dừng. Xem Logs trên Vercel để chẩn đoán.
+Lệnh review dùng ngân sách 270 giây cho đọc PR, artifact, trạng thái model và gọi/chuyển model; lời gọi model kết thúc trước deadline này 20 giây để chừa thời gian đăng kết quả lên GitHub. Testcase giữ ngân sách 210 giây và timeout riêng 45 giây/lượt. Timeout I/O giảm theo thời gian còn lại; không bắt đầu gọi model khi còn dưới 5 giây. Function Vercel có giới hạn 300 giây; cleanup comment có ngân sách riêng 12 giây. Đây là deadline hợp tác qua timeout I/O, không phải worker có cơ chế cưỡng chế dừng; instance dừng đột ngột có thể để lại comment trạng thái cũ. Không có job nền cập nhật sau khi instance dừng. Xem Logs trên Vercel để chẩn đoán.
+
+Để bật cooldown giữa các request trên Vercel, tạo/kết nối Redis có REST API tương thích Upstash, thêm URL và token ở trên vào môi trường deployment rồi redeploy. Không đưa token vào repository. Kiểm tra hai lần gọi review liên tiếp khi model trả 503: lần sau phải bỏ qua model đó trong 5 phút. Không cần cấu hình Vercel Cron. Chỉ tạo PR này chưa cấp phát Redis hoặc cập nhật biến môi trường của deployment.
 
 ## Phát triển cục bộ
 

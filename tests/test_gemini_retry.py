@@ -60,7 +60,7 @@ class GeminiRetryTests(unittest.TestCase):
             options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
             return original_client(**kwargs)
 
-        with patch.object(review.genai, "Client", side_effect=make_client):
+        with patch.object(review.genai, "Client", side_effect=make_client), patch.object(review.time, "sleep"):
             if schema is not None:
                 result = review.call_gemini_json(
                     "test-key", "Test PR", testcase.SYSTEM_PROMPT, schema, deadline=deadline,
@@ -72,11 +72,12 @@ class GeminiRetryTests(unittest.TestCase):
                 )
         return result, len(calls)
 
-    def test_testcase_timeout_reaches_sdk_without_changing_review_default(self):
+    def test_testcase_timeout_is_independent_of_review_timeout(self):
         self.run_with_statuses([200], schema=testcase.TestcaseResult, payload={"tests": []}, timeout_ms=45_000)
         self.assertEqual(self.timeout_ms, 45_000)
         self.run_with_statuses([200])
-        self.assertEqual(self.timeout_ms, 15_000)
+        self.assertGreaterEqual(self.timeout_ms, 116_000)
+        self.assertLessEqual(self.timeout_ms, 120_000)
 
     def test_review_sends_zero_temperature_and_boundary_checklist(self):
         self.run_with_statuses([200])
@@ -164,12 +165,33 @@ class GeminiRetryTests(unittest.TestCase):
             self.run_with_statuses([httpx.ReadTimeout("test"), httpx.ReadTimeout("test")])
         self.assertEqual(caught.exception.reason, "timeout")
         self.assertIsNone(caught.exception.http_status)
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.calls), 1)
 
     def test_remaining_budget_reduces_model_timeout(self):
         with patch.object(review.time, "monotonic", return_value=100):
             self.run_with_statuses([200], deadline=106)
-        self.assertEqual(self.timeout_ms, 1500)
+        self.assertEqual(self.timeout_ms, 3000)
+
+    def test_503_retry_shares_original_model_deadline(self):
+        with patch.object(review.time, "monotonic", return_value=100) as clock:
+            def generate(*args, **kwargs):
+                if clock.return_value == 100:
+                    clock.return_value = 180
+                    raise review.ModelUnavailable("model", "overloaded", 503)
+                return review.ReviewResult(summary="OK")
+            with patch.object(review, "call_gemini_json", side_effect=generate) as call, patch.object(
+                review.time, "sleep",
+            ) as sleep:
+                review.call_gemini_review("key", "title", "", "+ line", deadline=350)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual([item.args[5] for item in call.call_args_list], [220, 220])
+        self.assertTrue(all(item.kwargs['attempts'] == 1 for item in call.call_args_list))
+        sleep.assert_called_once_with(2)
+
+    def test_http_504_is_not_retried(self):
+        with self.assertRaises(review.ModelUnavailable):
+            self.run_with_statuses([504])
+        self.assertEqual(len(self.calls), 1)
 
     def test_insufficient_budget_does_not_call_model(self):
         with patch.object(review.time, "monotonic", return_value=100), patch.object(review.genai, "Client") as client:

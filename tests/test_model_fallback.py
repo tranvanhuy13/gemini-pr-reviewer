@@ -163,7 +163,7 @@ class ModelFallbackTests(unittest.TestCase):
     def test_budget_exhaustion_stops_before_next_model(self):
         with patch.object(review.time, "monotonic", return_value=100) as clock:
             def overloaded(**kwargs):
-                clock.return_value = 311
+                clock.return_value = 371
                 raise review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503)
             with patch.object(review, "call_gemini_review", side_effect=overloaded) as call:
                 result = self.run_review()

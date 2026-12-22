@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from review_context import get_artifact_context
 from review_progress import ReviewProgress
+from review_model_state import ModelState
 
 try:
     import httpx2
@@ -35,6 +36,8 @@ MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
 ResultModel = TypeVar("ResultModel", bound=BaseModel)
 REVIEW_BUDGET_SECONDS = 210
+REVIEW_TOTAL_SECONDS = 270
+REVIEW_MODEL_SECONDS = 120
 MODEL_ATTEMPTS = 2
 MODEL_TIMEOUT_MS = 15_000
 
@@ -307,9 +310,20 @@ def call_gemini_review(
     deadline: float | None = None,
 ) -> ReviewResult:
     user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
-    return call_gemini_json(
-        api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, deadline, temperature=0,
-    )
+    model_deadline = time.monotonic() + REVIEW_MODEL_SECONDS
+    if deadline is not None:
+        model_deadline = min(model_deadline, deadline)
+    for attempt in range(2):
+        try:
+            return call_gemini_json(
+                api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, model_deadline,
+                temperature=0, attempts=1, timeout_ms=120_000,
+            )
+        except ModelUnavailable as exc:
+            if exc.http_status != 503 or attempt or request_timeout(model_deadline, 120) < 7:
+                raise
+            time.sleep(2)
+    raise AssertionError("unreachable")
 
 
 def call_gemini_json(
@@ -501,7 +515,7 @@ def post_review(
     summary_body = "\n".join(summary_parts)
 
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
-    payload = {
+    payload: dict[str, Any] = {
         "commit_id": commit_sha,
         "body": summary_body,
         "event": event,
@@ -566,7 +580,7 @@ def run_pr_review(
     request_comment_id: int | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
-    deadline = time.monotonic() + REVIEW_BUDGET_SECONDS
+    deadline = time.monotonic() + REVIEW_TOTAL_SECONDS
     with ReviewProgress(repo, pr_number, github_headers(github_token), model, request_comment_id) as progress:
         try:
             result = _run_pr_review(
@@ -595,9 +609,15 @@ def _run_pr_review(
     progress.phase("Đang đọc description và artifact của PR trước khi gửi context cho Gemini.")
     artifact_context = get_artifact_context(repo, pr_info, headers)
     candidates = MODEL_PRIORITY[MODEL_PRIORITY.index(model):]
+    state = ModelState(gemini_api_key, deadline)
+    skipped = []
     last_unavailable = None
     for index, candidate in enumerate(candidates):
         request_timeout(deadline, REVIEW_BUDGET_SECONDS)
+        if not state.acquire(candidate):
+            skipped.append(candidate)
+            progress.phase(f"`{candidate}` đang tạm nghỉ hoặc được thử phục hồi; đang chọn model tiếp theo.")
+            continue
         progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code…")
         try:
             review = call_gemini_review(
@@ -607,9 +627,10 @@ def _run_pr_review(
                 diff_text=diff_text,
                 model=candidate,
                 artifact_context=artifact_context,
-                deadline=deadline,
+                deadline=deadline - 20,
             )
         except DailyQuotaExceeded:
+            state.failure(candidate, "daily_quota")
             if index + 1 < len(candidates):
                 message = (
                     f"`{candidate}` đã hết quota ngày theo phản hồi của Gemini. "
@@ -629,6 +650,7 @@ def _run_pr_review(
             progress.phase(message)
             continue
         except ModelUnavailable as exc:
+            state.failure(candidate, exc.reason)
             last_unavailable = exc
             descriptions = {
                 "overloaded": "đang quá tải",
@@ -642,7 +664,7 @@ def _run_pr_review(
             detail = f"HTTP {exc.http_status}" if exc.http_status is not None else "timeout cục bộ"
             message = f"`{candidate}` {descriptions[exc.reason]} ({detail}). "
             if (exc.http_status in (503, 504) or exc.reason == "timeout") and index + 1 < len(candidates):
-                message += (f"Sau tối đa {MODEL_ATTEMPTS} lần thử, đang chuyển xuống "
+                message += ("đang chuyển xuống "
                             f"`{candidates[index + 1]}` để tiếp tục review.")
                 progress.phase(message)
                 continue
@@ -652,7 +674,11 @@ def _run_pr_review(
             )
             return {"status": "unavailable", "model": candidate, "reason": exc.reason,
                     "message": message}
+        except Exception:
+            state.release(candidate)
+            raise
 
+        state.success(candidate)
         report_count = len(artifact_context["reports"])
         context_note = f"Context: PR description + {report_count} artifact report(s)."
         if artifact_context["notes"]:
@@ -660,6 +686,10 @@ def _run_pr_review(
         review.summary = f"Model: `{candidate}`\n\n{context_note}\n\n{review.summary}"
         result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, deadline=deadline)
         return {"status": "reviewed", "model": candidate, **result}
+    if skipped:
+        message = "Các model còn lại đang tạm nghỉ hoặc được thử phục hồi. Hãy gọi review lại sau."
+        progress.phase(message)
+        return {"status": "unavailable", "reason": "models_cooling_down", "message": message}
     if last_unavailable is not None:
         return {"status": "unavailable", "model": last_unavailable.model,
                 "reason": last_unavailable.reason, "message": message}
