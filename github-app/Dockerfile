@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r re
 
 COPY github-app/app.py .
 COPY .github/scripts/review.py .
+COPY .github/scripts/review_model_state.py .
 COPY .github/scripts/review_context.py .
 COPY .github/scripts/review_progress.py .
 COPY .github/scripts/testcase.py .
