@@ -31,6 +31,28 @@ class VercelAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_json_error_is_not_logged_as_cost_guard(self):
+        job = entrypoint.github_app
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            job, "_get_installation_token", return_value="test-token",
+        ), patch.object(job, "run_pr_review", side_effect=json.JSONDecodeError(
+            "Unterminated string", '{"summary": "unfinished', 12,
+        )), patch.object(job, "post_status_comment"), patch.object(job, "logger") as logger:
+            job._handle_review_job("owner/repo", 35, 123, 456)
+        logger.exception.assert_called_once()
+        logger.warning.assert_not_called()
+
+    def test_actual_cost_guard_has_separate_log_classification(self):
+        job = entrypoint.github_app
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            job, "_get_installation_token", return_value="test-token",
+        ), patch.object(job, "run_pr_review", side_effect=job.CostGuardError("blocked")), patch.object(
+            job, "logger",
+        ) as logger:
+            job._handle_review_job("owner/repo", 35, 123, 456)
+        logger.warning.assert_called_once()
+        logger.exception.assert_not_called()
+
     def test_unsigned_webhook_rejected(self):
         self.assertEqual(self.client.post("/webhook", json={}).status_code, 401)
 
