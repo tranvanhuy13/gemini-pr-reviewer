@@ -317,11 +317,11 @@ def call_gemini_json(
     model: str = DEFAULT_GEMINI_MODEL, deadline: float | None = None,
     *, usage: dict[str, Any] | None = None, attempts: int = MODEL_ATTEMPTS,
     temperature: float = 0.2,
+    timeout_ms: int = MODEL_TIMEOUT_MS,
 ) -> ResultModel:
     """Shared bounded Gemini call; schemas decide review vs testcase output."""
     enforce_zero_cost_guard(model, system_prompt + user_prompt)
 
-    timeout_ms = MODEL_TIMEOUT_MS
     if deadline is not None:
         remaining = request_timeout(deadline, REVIEW_BUDGET_SECONDS)
         # Reserve up to 3 seconds for the SDK retry delay including jitter.

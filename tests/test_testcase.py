@@ -95,6 +95,14 @@ class ProposalTests(unittest.TestCase):
 
 
 class TestcaseIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        settings = patch.object(tc, "get_project_settings", return_value=dict(context.DEFAULT_PROJECT))
+        settings.start()
+        self.addCleanup(settings.stop)
+        sleep = patch.object(tc.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
     def test_testcase_failure_comment_has_no_review_label(self):
         with patch.dict(app.github_app.os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
             app.github_app, "_get_installation_token", return_value="token"
@@ -113,24 +121,50 @@ class TestcaseIntegrationTests(unittest.TestCase):
         ) as token, patch.object(app.github_app, "run_pr_testcase") as run:
             app.github_app._handle_testcase_job("owner/repo", 1, 10, 456)
         token.assert_called_once_with(10)
-        run.assert_called_once_with("owner/repo", 1, "token", "test-key", app.github_app.GEMINI_MODEL, 456)
+        run.assert_called_once_with("owner/repo", 1, "token", "test-key", app.github_app.GEMINI_TESTCASE_MODEL, 456)
 
-    def run_job(self, model_effect=None, stale=False, artifacts=None, source=None):
+    def run_job(self, model_effect=None, stale=False, artifacts=None, source=None, project=None, files=None):
         progress = MagicMock()
         current = {**PR, "head": {**PR["head"], "sha": "b" * 40}} if stale else PR
         model_effect = model_effect or [tc.TestcaseResult(tests=[proposal()])]
         with patch.object(tc, "get_pr_info", side_effect=[PR, current]), patch.object(
-            tc, "get_pr_files", return_value=[{"filename": "pagination.py", "status": "modified",
+            tc, "get_pr_files", return_value=files if files is not None else [{"filename": "pagination.py", "status": "modified",
                 "patch": "@@ -1,2 +1,2 @@\n def paginate(size):\n-    return 10\n+    return 10 / size"}]
         ), patch.object(
             tc, "get_source_context", return_value=source if source is not None else SOURCE
         ), patch.object(tc, "get_artifact_context", return_value=artifacts if artifacts is not None else ARTIFACTS), patch.object(
             tc, "call_gemini_json", side_effect=model_effect
-        ) as model, patch.object(tc.requests, "post") as post:
-            outcome = tc._run("owner/repo", 1, {}, "key", tc.DEFAULT_GEMINI_MODEL,
+        ) as model, patch.object(tc.requests, "post") as post, patch.object(
+            tc, "get_project_settings", return_value=project or dict(context.DEFAULT_PROJECT)
+        ):
+            outcome = tc._run("owner/repo", 1, {}, "key", tc.DEFAULT_TESTCASE_MODEL,
                               7, progress, time.monotonic() + 100)
         post.assert_not_called()
         return outcome, model, progress
+
+    def test_monorepo_config_reaches_prompt_validation_and_final_comment(self):
+        project = context.validate_project_settings({"testcase": {"working_directory": "django-backend"}})
+        path = "django-backend/quiz/pagination.py"
+        source = {"files": {path: SOURCE["files"]["pagination.py"]}, "notes": []}
+        item = proposal(path=path, test_code=proposal().test_code.replace("from pagination", "from quiz.pagination"))
+        files = [{"filename": path, "status": "added", "patch": "@@ -0,0 +1,2 @@\n+def paginate(size):\n+    return 10 / size"}]
+        outcome, model, progress = self.run_job([tc.TestcaseResult(tests=[item])], project=project, source=source, files=files)
+        self.assertEqual(outcome["status"], "testcase_generated")
+        self.assertEqual(json.loads(model.call_args.args[1])["project_paths"], project)
+        self.assertIn("django-backend/tests/test_gwen_zero.py", progress.publish.call_args.args[0])
+        self.assertIn("Từ thư mục `django-backend`", progress.publish.call_args.args[0])
+
+    def test_empty_and_rejected_proposals_have_distinct_outcomes(self):
+        outcome, _, _ = self.run_job([tc.TestcaseResult()])
+        self.assertEqual(outcome["status"], "no_proposals")
+        outcome, _, _ = self.run_job([tc.TestcaseResult(tests=[proposal(contract_excerpt="invented")])])
+        self.assertEqual(outcome["status"], "validation_rejected")
+
+    def test_enrichment_failure_is_not_published_as_missing_context(self):
+        source = {"files": {"pagination.py": SOURCE["files"]["pagination.py"] + "\ndef policy():\n    return 25\n"}, "notes": []}
+        request = tc.TestcaseResult(context_requests=[tc.ContextRequest(path="pagination.py", symbol="policy")])
+        with self.assertRaises(tc.ModelUnavailable):
+            self.run_job([request] + [tc.ModelUnavailable("model", "overloaded", 503)] * 3, source=source)
 
     def test_all_changed_lines_diagnosed_by_ci_skip_generation(self):
         from test_testcase_selection import report
@@ -157,11 +191,9 @@ class TestcaseIntegrationTests(unittest.TestCase):
 
     def test_fallback_is_included_in_total_call_budget(self):
         errors = [tc.DailyQuotaExceeded("quota")] * 5
-        outcome, model, _ = self.run_job(errors)
-        self.assertEqual(model.call_count, tc.MAX_MODEL_CALLS)
-        self.assertEqual(outcome["usage"]["model_calls"], tc.MAX_MODEL_CALLS)
-        for call in model.call_args_list:
-            self.assertEqual(call.kwargs["attempts"], 1)
+        with self.assertRaises(tc.ModelUnavailable) as error:
+            self.run_job(errors)
+        self.assertEqual(error.exception.reason, "daily_quota_exhausted")
 
     def test_validation_rejection_does_not_trigger_repair_calls(self):
         outcome, model, _ = self.run_job([tc.TestcaseResult(tests=[proposal(contract_excerpt="Invented")])])
@@ -188,7 +220,19 @@ class TestcaseIntegrationTests(unittest.TestCase):
         for error in (tc.DailyQuotaExceeded("quota"), tc.ModelUnavailable("model", "overloaded", 503)):
             outcome, model, _ = self.run_job([error, tc.TestcaseResult()])
             self.assertEqual(model.call_count, 2)
-            self.assertEqual(outcome["model"], tc.MODEL_PRIORITY[1])
+            self.assertEqual(outcome["model"], tc.TESTCASE_MODEL_PRIORITY[1])
+
+    def test_rate_limit_switches_model_without_hidden_sdk_retries(self):
+        outcome, model, _ = self.run_job([
+            tc.ModelUnavailable(tc.DEFAULT_TESTCASE_MODEL, "rate_limited", 429),
+            tc.TestcaseResult(tests=[proposal()]),
+        ])
+        self.assertEqual(outcome["test_count"], 1)
+        self.assertEqual(model.call_args_list[0].args[4], tc.DEFAULT_TESTCASE_MODEL)
+        self.assertEqual(model.call_args_list[1].args[4], "gemini-3.1-flash-lite")
+        for call in model.call_args_list:
+            self.assertEqual(call.kwargs["attempts"], 1)
+            self.assertEqual(call.kwargs["timeout_ms"], 45_000)
 
     def test_authentication_error_does_not_fallback(self):
         with self.assertRaises(tc.ModelUnavailable):
@@ -214,6 +258,14 @@ class TestcaseIntegrationTests(unittest.TestCase):
 
 
 class TestcaseLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        settings = patch.object(tc, "get_project_settings", return_value=dict(context.DEFAULT_PROJECT))
+        settings.start()
+        self.addCleanup(settings.stop)
+        sleep = patch.object(tc.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
     def run_snapshot(self, error_status=None, model_payload=None, loading_missing=False, context_error=None,
                      usage_metadata=None, continuation=False):
         original = review.genai.Client
@@ -294,12 +346,17 @@ class TestcaseLifecycleTests(unittest.TestCase):
         self.assertIsNone(usage["tokens_per_accepted_proposal"])
 
     def test_actual_http_attempts_are_bounded_across_fallback(self):
-        post, _, _ = self.run_snapshot(error_status=503)
+        post, update, _ = self.run_snapshot(error_status=503)
         post.assert_called_once()
         self.assertEqual(len(self.wire_requests), tc.MAX_MODEL_CALLS)
         self.assertEqual(self.final_outcome["usage"]["model_calls"], tc.MAX_MODEL_CALLS)
         self.assertFalse(self.final_outcome["usage"]["usage_complete"])
         self.assertTrue(all(call["sdk_attempt_limit"] == 1 for call in self.final_outcome["usage"]["calls"]))
+        self.assertEqual(self.final_outcome["status"], "unavailable")
+        body = update.call_args.kwargs["json"]["body"]
+        self.assertIn("HTTP 503", body)
+        self.assertNotIn("Chưa đủ cơ sở", body)
+        self.assertNotIn("Test đề xuất", body)
 
     def test_sdk_cannot_spend_hidden_continuation_requests(self):
         post, update, _ = self.run_snapshot(continuation=True)
@@ -353,6 +410,70 @@ class TestcaseLifecycleTests(unittest.TestCase):
 
 
 class SourceContextTests(unittest.TestCase):
+    def test_monorepo_paths_load_local_imports_and_related_tests_at_head(self):
+        project = context.validate_project_settings({"testcase": {"working_directory": "django-backend"}})
+        contents = {
+            "django-backend/quiz/result.py": "from quiz.policy import threshold\ndef passed(n):\n    return n > threshold\n",
+            "django-backend/quiz/policy.py": "threshold = 70\n",
+            "django-backend/tests/test_result.py": "from quiz.result import passed\ndef test_passed():\n    assert passed(100)\n",
+        }
+
+        def respond(url, **kwargs):
+            self.assertEqual(kwargs["params"], {"ref": SHA})
+            path = url.split("/contents/")[1]
+            if path == "django-backend/tests":
+                return self.response([{"type": "file", "path": "django-backend/tests/test_result.py", "name": "test_result.py"}])
+            if path not in contents:
+                response = self.response({})
+                response.raise_for_status.side_effect = requests.HTTPError("404")
+                return response
+            raw = contents[path].encode()
+            return self.response({"type": "file", "size": len(raw), "encoding": "base64",
+                                  "content": base64.b64encode(raw).decode()})
+
+        with patch.object(context.requests, "get", side_effect=respond) as get:
+            source = context.get_source_context(PR, [{"filename": "django-backend/quiz/result.py",
+                "testcase_lines": [3]}], {}, time.monotonic() + 30, project)
+        self.assertEqual(set(source["files"]), set(contents))
+        urls = [call.args[0] for call in get.call_args_list]
+        self.assertFalse(any(url.endswith("/contents/quiz/policy.py") for url in urls))
+
+    def test_monorepo_result_has_repository_path_and_working_directory(self):
+        project = context.validate_project_settings({"testcase": {"working_directory": "django-backend"}})
+        body = tc.format_result(tc.TestcaseResult(tests=[proposal()]), SHA, "model", ARTIFACTS, [], project=project)
+        self.assertIn("`django-backend/tests/test_gwen_zero.py`", body)
+        self.assertIn("Từ thư mục `django-backend`", body)
+        self.assertIn("python -m unittest discover -s tests -p test_gwen_zero.py", body)
+        existing = {**SOURCE["files"], "django-backend/tests/test_gwen_zero.py": "existing"}
+        result = tc.validate_proposals(tc.TestcaseResult(tests=[proposal()]), existing, PR["body"], HUNKS, project=project)
+        self.assertEqual(result.tests, [])
+
+    def test_project_configuration_is_bounded_pinned_and_never_executes_commands(self):
+        raw = json.dumps({"testcase": {"working_directory": "django-backend"}}).encode()
+        item = {"type": "file", "size": len(raw), "encoding": "base64",
+                "content": base64.b64encode(raw).decode()}
+        with patch.object(context.requests, "get", return_value=self.response(item)) as get:
+            project = context.get_project_settings(PR, {}, time.monotonic() + 10)
+        self.assertEqual(project["source_root"], "django-backend")
+        self.assertEqual(project["test_root"], "django-backend/tests")
+        self.assertTrue(get.call_args.args[0].endswith("/contents/.gwen.json"))
+        self.assertEqual(get.call_args.kwargs["params"], {"ref": SHA})
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        for config in ({"testcase": {"command": "run me"}}, {"testcase": []},
+                       {"testcase": {"working_directory": "../escape"}},
+                       {"testcase": {"source_root": "https://example.com"}},
+                       {"testcase": {"working_directory": "backend", "test_root": "tests"}},
+                       {"testcase": {"working_directory": "backend;whoami"}}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                context.validate_project_settings(config)
+        missing = self.response({})
+        missing.status_code = 404
+        with patch.object(context.requests, "get", return_value=missing):
+            self.assertEqual(context.get_project_settings(PR, {}, time.monotonic() + 10), context.DEFAULT_PROJECT)
+        with patch.object(context.requests, "get", return_value=self.response({"type": "symlink"})):
+            with self.assertRaises(context.ProjectConfigurationError):
+                context.get_project_settings(PR, {}, time.monotonic() + 10)
+
     def test_loader_does_not_fetch_unrelated_tests_or_global_config(self):
         def respond(url, **kwargs):
             path = url.split("/contents/")[1]

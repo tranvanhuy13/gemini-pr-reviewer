@@ -10,7 +10,7 @@ import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 
 from review import DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
-from testcase import run_pr_testcase
+from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
@@ -31,6 +31,7 @@ INVALID_COMMAND_HELP = (
     "Có thể thay `@gw` bằng `@gwen`; không phân biệt chữ hoa/thường."
 )
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+GEMINI_TESTCASE_MODEL = os.getenv("GEMINI_TESTCASE_MODEL", DEFAULT_TESTCASE_MODEL).strip()
 ALLOWED_USERS = {
     u.strip().lower()
     for u in os.getenv("ALLOWED_USERS", "tranvanhuy13").split(",")
@@ -140,7 +141,7 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
         token = _get_installation_token(installation_id)
         if not api_key:
             raise ValueError("Thiếu GEMINI_API_KEY")
-        run_pr_testcase(repo, pr_number, token, api_key, GEMINI_MODEL, request_comment_id)
+        run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id)
     except Exception:
         logger.exception("Lỗi testcase %s#%s", repo, pr_number)
         if token:
