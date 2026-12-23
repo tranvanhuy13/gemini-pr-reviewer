@@ -564,7 +564,32 @@ def post_review(
 
     resp.raise_for_status()
     print(f"[OK] Đã đăng review ({event}) với {len(inline_comments)} inline comment(s) cho {repo}#{pr_number}.")
+    react_to_review(resp, headers, event, deadline)
     return {"event": event, "inline_comments": len(inline_comments), "fallback_comments": len(fallback_comments)}
+
+
+def react_to_review(response: requests.Response, headers: dict[str, str], event: str, deadline=None) -> None:
+    """React only to the review just posted; failures must not undo delivery."""
+    content = {"APPROVE": "HOORAY", "REQUEST_CHANGES": "CONFUSED"}.get(event)
+    if content is None:
+        return
+    try:
+        node_id = response.json().get("node_id")
+        if not isinstance(node_id, str) or not node_id:
+            return
+        reaction = requests.post(
+            "https://api.github.com/graphql", headers=headers,
+            json={
+                "query": "mutation($input: AddReactionInput!) { addReaction(input: $input) { reaction { content } } }",
+                "variables": {"input": {"subjectId": node_id, "content": content}},
+            }, timeout=request_timeout(deadline, 5),
+        )
+        reaction.raise_for_status()
+        payload = reaction.json()
+        if payload.get("errors") or not payload.get("data", {}).get("addReaction"):
+            logger.warning("Could not react to posted review event=%s (GraphQL error)", event)
+    except (requests.RequestException, ValueError, TypeError, AttributeError, ReviewBudgetExceeded):
+        logger.warning("Could not react to posted review event=%s", event)
 
 
 def post_status_comment(

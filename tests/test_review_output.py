@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import requests
+
 import app
 import review
 
@@ -83,6 +85,65 @@ class ReviewOutputTests(unittest.TestCase):
         self.assertEqual(payload["event"], "REQUEST_CHANGES")
         self.assertIn("Gemini Code Review", payload["body"])
         self.assertIn(self.suggestion, payload["body"])
+
+    def test_reaction_targets_own_review_and_matches_blocker_status(self):
+        for severity, expected in ((None, "HOORAY"), ("SUGGESTION", "HOORAY"), ("BLOCKER", "CONFUSED")):
+            with self.subTest(severity=severity):
+                if severity:
+                    self.comment.severity = severity
+                posted = MagicMock(status_code=201)
+                posted.json.return_value = {"node_id": "PRR_posted_review"}
+                reacted = MagicMock(status_code=200)
+                reacted.json.return_value = {"data": {"addReaction": {"reaction": {"content": expected}}}}
+                result, post = self.submit([self.comment] if severity else [], [posted, reacted])
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(post.call_args.args[0], "https://api.github.com/graphql")
+                self.assertEqual(post.call_args.kwargs["json"]["variables"]["input"], {
+                    "subjectId": "PRR_posted_review", "content": expected,
+                })
+                self.assertEqual(post.call_args.kwargs["timeout"], 5)
+                self.assertEqual(result["event"], "REQUEST_CHANGES" if severity == "BLOCKER" else "APPROVE")
+
+    def test_reaction_uses_review_returned_after_inline_fallback(self):
+        rejected = MagicMock(status_code=422, text="Invalid position")
+        posted = MagicMock(status_code=201)
+        posted.json.return_value = {"node_id": "PRR_fallback_review"}
+        reacted = MagicMock(status_code=200)
+        reacted.json.return_value = {"data": {"addReaction": {"reaction": {"content": "CONFUSED"}}}}
+        result, post = self.submit([self.comment], [rejected, posted, reacted])
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["input"]["subjectId"], "PRR_fallback_review")
+        self.assertEqual(result["event"], "REQUEST_CHANGES")
+
+    def test_reaction_failure_does_not_retry_or_invalidate_posted_review(self):
+        for failure in (requests.Timeout("timeout"), requests.HTTPError("403"),
+                        {"errors": [{"message": "forbidden"}]}, {"data": None}):
+            with self.subTest(failure=failure):
+                posted = MagicMock(status_code=201)
+                posted.json.return_value = {"node_id": "PRR_posted_review"}
+                reacted = MagicMock(status_code=200)
+                reacted.json.return_value = failure
+                result, post = self.submit([], [posted, failure if isinstance(failure, Exception) else reacted])
+                self.assertEqual(result["event"], "APPROVE")
+                self.assertEqual(post.call_count, 2)
+
+    def test_failed_review_post_never_reacts(self):
+        rejected = MagicMock(status_code=403)
+        rejected.raise_for_status.side_effect = requests.HTTPError("403")
+        with patch.object(review.requests, "post", return_value=rejected) as post:
+            with self.assertRaises(requests.HTTPError):
+                review.post_review("owner/repo", 1, "sha", {}, review.ReviewResult(), {})
+        post.assert_called_once()
+
+    def test_expired_budget_skips_reaction_after_review_is_posted(self):
+        posted = MagicMock(status_code=201)
+        posted.json.return_value = {"node_id": "PRR_posted_review"}
+        with patch.object(review.requests, "post", return_value=posted) as post, patch.object(
+            review.time, "monotonic", side_effect=[100, 106],
+        ):
+            result = review.post_review("owner/repo", 1, "sha", {}, review.ReviewResult(), {}, deadline=105)
+        self.assertEqual(result["event"], "APPROVE")
+        post.assert_called_once()
 
 
 if __name__ == "__main__":
