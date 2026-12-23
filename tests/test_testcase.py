@@ -96,6 +96,9 @@ class ProposalTests(unittest.TestCase):
 
 class TestcaseIntegrationTests(unittest.TestCase):
     def setUp(self):
+        reaction = patch.object(app.github_app, "_react_to_mention")
+        reaction.start()
+        self.addCleanup(reaction.stop)
         settings = patch.object(tc, "get_project_settings", return_value=dict(context.DEFAULT_PROJECT))
         settings.start()
         self.addCleanup(settings.stop)
@@ -259,6 +262,9 @@ class TestcaseIntegrationTests(unittest.TestCase):
 
 class TestcaseLifecycleTests(unittest.TestCase):
     def setUp(self):
+        reaction = patch.object(app.github_app, "_react_to_mention")
+        reaction.start()
+        self.addCleanup(reaction.stop)
         settings = patch.object(tc, "get_project_settings", return_value=dict(context.DEFAULT_PROJECT))
         settings.start()
         self.addCleanup(settings.stop)

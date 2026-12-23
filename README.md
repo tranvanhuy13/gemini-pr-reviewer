@@ -23,6 +23,8 @@ Comment lệnh review hoặc sinh testcase trên PR:
 
 Bot chỉ xử lý comment **mới tạo** trên PR từ người dùng trong `ALLOWED_USERS`. Chỉnh sửa comment cũ không kích hoạt lại review. Comment từ tài khoản bot bị bỏ qua. Hai lệnh cũ đã được loại bỏ; biến `TRIGGER_KEYWORD` không còn được sử dụng.
 
+Khi nhận xử lý comment có tag hợp lệ `@gw` hoặc `@gwen`, Gwen thả reaction 👀 vào chính comment đó để xác nhận đã thấy yêu cầu. Reaction áp dụng cho lệnh review, testcase và cả tag thiếu/sai lệnh được bot trả hướng dẫn. 👀 chỉ xác nhận đã nhận, không có nghĩa tác vụ đã hoàn tất. Nếu không thả được reaction, bot vẫn tiếp tục xử lý yêu cầu.
+
 Nếu comment có mention hợp lệ `@gw` hoặc `@gwen` nhưng không có lệnh được hỗ trợ (ví dụ `@gw tcc`, `@gwen` hoặc đặt lệnh ở dòng kế tiếp), bot trả **“Không tìm thấy lệnh hợp lệ”** kèm danh sách lệnh review/testcase. Phản hồi này không gọi Gemini. Comment không gọi bot, mention sai như `@gwen-review`, người không có quyền và comment của bot vẫn được bỏ qua. Nếu comment có một lệnh hợp lệ, bot xử lý lệnh đó theo quy tắc phía trên.
 
 Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hiển thị và tài khoản đăng review vẫn do GitHub App quản lý; cấu hình trong repo không tự đổi tên App hoặc tạo hai tài khoản GitHub.
