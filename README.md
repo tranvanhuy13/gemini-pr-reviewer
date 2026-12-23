@@ -25,6 +25,8 @@ Bot chỉ xử lý comment **mới tạo** trên PR từ người dùng trong `A
 
 Khi nhận xử lý comment có tag hợp lệ `@gw` hoặc `@gwen`, Gwen thả reaction 👀 vào chính comment đó để xác nhận đã thấy yêu cầu. Reaction áp dụng cho lệnh review, testcase và cả tag thiếu/sai lệnh được bot trả hướng dẫn. 👀 chỉ xác nhận đã nhận, không có nghĩa tác vụ đã hoàn tất. Nếu không thả được reaction, bot vẫn tiếp tục xử lý yêu cầu.
 
+Sau khi đăng review thành công, Gwen tự thả reaction vào **phần review do bot vừa đăng**: 🎉 khi không có lỗi `BLOCKER` (`APPROVE`, kể cả chỉ có gợi ý), hoặc 😕 khi có lỗi `BLOCKER` (`REQUEST_CHANGES`). Hai reaction này không nằm trên comment tag và không áp dụng cho testcase. Nếu review lỗi, timeout hoặc chưa đăng được thì không có reaction kết quả; lỗi thả reaction không làm mất review đã đăng. 🎉 phản ánh kết luận của bot trong phạm vi review, không bảo đảm code không còn lỗi.
+
 Nếu comment có mention hợp lệ `@gw` hoặc `@gwen` nhưng không có lệnh được hỗ trợ (ví dụ `@gw tcc`, `@gwen` hoặc đặt lệnh ở dòng kế tiếp), bot trả **“Không tìm thấy lệnh hợp lệ”** kèm danh sách lệnh review/testcase. Phản hồi này không gọi Gemini. Comment không gọi bot, mention sai như `@gwen-review`, người không có quyền và comment của bot vẫn được bỏ qua. Nếu comment có một lệnh hợp lệ, bot xử lý lệnh đó theo quy tắc phía trên.
 
 Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hiển thị và tài khoản đăng review vẫn do GitHub App quản lý; cấu hình trong repo không tự đổi tên App hoặc tạo hai tài khoản GitHub.
@@ -53,17 +55,7 @@ Testcase dùng biến riêng `GEMINI_TESTCASE_MODEL`, mặc định `gemini-3.5-
 
 Nếu mọi lượt đều thất bại, comment báo model/HTTP/lý do và trạng thái `unavailable`, không báo thiếu contract hoặc thành công với 0 test. Các kết quả `no_candidates`, `no_proposals`, `validation_rejected`, `configuration_error` được phân biệt trong log/outcome. Đổi thứ tự model không bảo đảm provider luôn khả dụng.
 
-Với monorepo như backend ở `django-backend`, thêm `.gwen.json` tại gốc repo đích:
-
-```json
-{
-  "testcase": {
-    "working_directory": "django-backend",
-    "source_root": "django-backend",
-    "test_root": "django-backend/tests"
-  }
-}
-```
+Có thể cấu hình thư mục chạy, source và test của testcase bằng các khóa `working_directory`, `source_root`, `test_root` trong mục `testcase` của `.gwen.json` tại gốc repo đích.
 
 Các đường dẫn tính từ gốc repository; source/test root phải nằm trong working directory. Mặc định cả source root và working directory là gốc repo, test root là `tests`. Nếu chỉ đặt working directory, hai root mặc định theo thư mục đó. Bot đọc cấu hình đúng head SHA, giới hạn kích thước, chỉ nhận ba khóa đường dẫn, từ chối traversal/URL/lệnh hoặc cấu hình lỗi. Chỉ HTTP 404 mới dùng mặc định; lỗi quyền/mạng không bị coi là không có cấu hình. Import tuyệt đối cục bộ được đọc dưới source root; test liên quan được tìm trong test root. Comment ghi đường dẫn lưu từ gốc repo và thư mục chạy tương ứng. Người dùng chuẩn bị dependencies và đưa source root lên Python import path nếu dự án cần; bot không cài dependencies hoặc chạy code PR. Cấu hình này chỉ áp dụng phần Python, chưa bổ sung sinh test React/TypeScript.
 
