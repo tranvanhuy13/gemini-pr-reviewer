@@ -122,9 +122,9 @@ Trước khi làm mượt, script nối khe đứt một pixel bằng phép đó
 
 Tạo lại bằng `python scripts/generate_loading_animation.py` sau khi cài Pillow (`python -m pip install Pillow`); server không cần Pillow. Ảnh được tải từ nhánh `main` sau khi merge; text vẫn đọc được khi ảnh không hiển thị. Đây là minh họa, không phải heartbeat; nếu quá 5 phút chưa cập nhật, kiểm tra PR và log trước khi gọi lại.
 
-### Chuyển model khi hết quota hoặc quá tải
+### Chọn model và xử lý lỗi review
 
-Mỗi yêu cầu bắt đầu từ `GEMINI_MODEL` (mặc định `gemini-4-hydrogen`), rồi chuyển xuống các model kế tiếp trong danh sách khi API xác nhận hết quota ngày hoặc lỗi quá tải/timeout sau retry:
+Lệnh review ưu tiên `GEMINI_MODEL` (mặc định `gemini-4-hydrogen`), rồi chuyển xuống các model kế tiếp khi gặp lỗi cho phép fallback:
 
 ```text
 gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash
@@ -135,7 +135,29 @@ Thông báo timeout, quá tải và chuyển model được cập nhật ngay tr
 
 Với lệnh review, mỗi model có ngân sách chung tối đa 120 giây, bao gồm retry. Timeout cục bộ hoặc HTTP 504 chuyển sang model tiếp theo ngay, không gọi lại cùng model. Chỉ HTTP 503 được retry một lần sau 2 giây trong ngân sách còn lại. Timeout thực tế giảm theo thời gian còn lại và chừa một khoảng đệm nhỏ trước deadline. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
 
-Review cũng chuyển model khi Gemini trả JSON lỗi/sai cấu trúc hoặc phản hồi chưa hoàn tất (`MAX_TOKENS`, `CONTINUATION`, bị chặn hay rỗng). Không ghép/sửa JSON dở dang và không đăng review từ phản hồi thiếu trường `summary`/`comments`. Lỗi này không đánh dấu model quá tải và không kích hoạt cooldown. Các lần chuyển vẫn dùng ngân sách review hiện tại; nếu hết model hoặc hết thời gian, bot giữ lý do trên comment tiến trình. Log ghi model, finish reason và số token output/thinking khi API cung cấp, không ghi nội dung phản hồi. Lỗi parse/validation không được ghi nhầm là cost guard; cost guard thực sự có loại lỗi riêng.
+#### Khi Gemini trả phản hồi không dùng được
+
+Bot kiểm tra trạng thái hoàn tất và cấu trúc phản hồi trước khi đăng review:
+
+| Phản hồi Gemini | Phân loại | Xử lý |
+| --- | --- | --- |
+| JSON lỗi, ví dụ chuỗi chưa đóng (`Unterminated string`) | `invalid_response` | Chuyển sang model tiếp theo |
+| JSON sai cấu trúc hoặc thiếu `summary`/`comments` | `invalid_response` | Chuyển sang model tiếp theo |
+| Chưa hoàn tất (`MAX_TOKENS`, `CONTINUATION`), bị chặn hoặc rỗng | `incomplete_response` | Chuyển sang model tiếp theo |
+
+Bot không gọi lại cùng model để sửa phản hồi, không nối hoặc tự vá JSON dở dang và không đăng review/approve từ các phản hồi trên. Với SDK hỗ trợ, automatic continuation được tắt để tránh tự gọi tiếp ngoài luồng fallback. Lỗi phản hồi không kích hoạt cooldown vì chưa đủ căn cứ kết luận model đang quá tải.
+
+Các lần fallback vẫn dùng chung ngân sách review 270 giây, gồm phần thời gian dành cho GitHub; chuyển model không đặt lại ngân sách. Nếu hết model hoặc hết thời gian, bot dừng và cập nhật lý do trong comment tiến trình hiện có. Không có kết quả review mới từ phản hồi bị loại. Quy tắc xử lý phản hồi của lệnh testcase giữ nguyên.
+
+#### Đọc log lỗi review
+
+Log phân biệt lỗi phản hồi với cost guard:
+
+- `invalid_response`: JSON không hợp lệ hoặc không đúng cấu trúc review.
+- `incomplete_response`: phản hồi chưa hoàn tất, bị chặn hoặc rỗng.
+- `cost_guard`: model ngoài allowlist hoặc đầu vào vượt giới hạn token ước tính. Lỗi này dừng review; không chuyển model để vượt giới hạn.
+
+Lỗi parse/validation không còn bị ghi nhầm thành “Cost guard chặn job”. Khi API trả được metadata, log ghi model, `finish_reason` và số token output/thinking để hỗ trợ chẩn đoán; không ghi nội dung phản hồi. Một lỗi `Unterminated string` chỉ xác nhận JSON không hoàn chỉnh, chưa đủ để kết luận đã hết thời gian hoặc chạm giới hạn output; cần đối chiếu `finish_reason` và log tương ứng.
 
 Khi cấu hình Redis REST, lệnh review ưu tiên model mạnh nhất từ `GEMINI_MODEL` trở xuống chưa bị tạm bỏ qua: quá tải 503 nghỉ 5 phút, timeout nghỉ 2 phút, hết quota ngày nghỉ 1 giờ rồi kiểm tra lại bằng yêu cầu review thực tế (API hiện chưa cung cấp giờ reset qua parser). Không dùng cron/probe định kỳ và không tự chạy lại yêu cầu cũ. Khi hết thời gian nghỉ, một request được thử phục hồi model; các request đồng thời chuyển xuống model tiếp theo. Khóa thử phục hồi tự hết hạn sau 135 giây nếu instance dừng. Nếu tất cả model đang nghỉ hoặc đang được thử phục hồi, bot báo để gọi lại sau.
 
