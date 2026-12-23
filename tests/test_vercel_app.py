@@ -12,6 +12,9 @@ import app as entrypoint
 
 class VercelAppTests(unittest.TestCase):
     def setUp(self):
+        reaction = patch.object(entrypoint.github_app, "_react_to_mention")
+        reaction.start()
+        self.addCleanup(reaction.stop)
         self.env = patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "test-secret"})
         self.env.start()
         self.addCleanup(self.env.stop)

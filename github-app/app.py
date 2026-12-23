@@ -88,6 +88,20 @@ def _get_installation_token(installation_id: int) -> str:
     return resp.json()["token"]
 
 
+def _react_to_mention(repo: str, comment_id: int | None, token: str) -> None:
+    """Acknowledge accepted mentions without blocking the requested job on failure."""
+    if type(comment_id) is not int or comment_id <= 0:
+        return
+    try:
+        response = requests.post(
+            f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}/reactions",
+            headers=github_headers(token), json={"content": "eyes"}, timeout=5,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        logger.warning("Không thể thả reaction cho %s comment=%s", repo, comment_id)
+
+
 def _handle_review_job(
     repo: str, pr_number: int, installation_id: int, request_comment_id: int | None = None,
 ) -> None:
@@ -96,11 +110,12 @@ def _handle_review_job(
     logger.info("Bắt đầu review %s#%s model=%s", repo, pr_number, GEMINI_MODEL)
     try:
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
+        token = _get_installation_token(installation_id)
+        _react_to_mention(repo, request_comment_id, token)
         if not gemini_api_key:
             logger.error("Thiếu GEMINI_API_KEY trên server")
             return
 
-        token = _get_installation_token(installation_id)
         result = run_pr_review(
             repo=repo,
             pr_number=pr_number,
@@ -139,6 +154,7 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
     try:
         api_key = os.environ.get("GEMINI_API_KEY", "")
         token = _get_installation_token(installation_id)
+        _react_to_mention(repo, request_comment_id, token)
         if not api_key:
             raise ValueError("Thiếu GEMINI_API_KEY")
         run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id)
@@ -160,6 +176,7 @@ def _handle_invalid_command_job(repo, pr_number, installation_id, request_commen
     """Reply only to an authorized user's explicit bot mention; no Gemini call."""
     try:
         token = _get_installation_token(installation_id)
+        _react_to_mention(repo, request_comment_id, token)
         post_status_comment(repo, pr_number, github_headers(token), INVALID_COMMAND_HELP,
                             request_comment_id, task="command")
     except Exception:
