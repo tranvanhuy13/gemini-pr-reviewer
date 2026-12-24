@@ -52,6 +52,16 @@ class SharedModelStateTests(unittest.TestCase):
         self.first.success(self.model)
         self.assertTrue(self.second.acquire(self.model))
 
+    def test_recovery_lease_covers_long_review_deadline(self):
+        self.first.deadline = time.monotonic() + 1260
+        self.first.failure(self.model, 'timeout')
+        self.expire_cooldown()
+        self.assertTrue(self.first.acquire(self.model))
+        now = int(self.redis.time()[0])
+        lease = int(self.redis.hget(self.first.prefix + self.model, 'lease'))
+        self.assertGreaterEqual(lease - now, 1274)
+        self.assertFalse(self.second.acquire(self.model))
+
     def test_cooldown_lengths(self):
         for reason, seconds in [('timeout', 120), ('overloaded', 300), ('daily_quota', 3600)]:
             with self.subTest(reason=reason):
@@ -129,7 +139,7 @@ class ReviewStateIntegrationTests(unittest.TestCase):
             review, 'call_gemini_review', return_value=review.ReviewResult(summary='OK'),
         ) as call:
             self.run_review()
-        self.assertEqual(call.call_args.kwargs['deadline'], 350)
+        self.assertEqual(call.call_args.kwargs['deadline'], 100 + review.review_total_seconds() - 20)
 
     def test_unexpected_model_error_releases_recovery_lease(self):
         with patch.object(review, 'ModelState') as state, patch.object(

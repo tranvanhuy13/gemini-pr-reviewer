@@ -1,6 +1,7 @@
 """Optional shared circuit breaker for review models, using Redis REST."""
 
 import hashlib
+import math
 import os
 import time
 import uuid
@@ -16,7 +17,7 @@ if redis.call('EXISTS', KEYS[1]) == 0 then return 1 end
 local until_at = tonumber(redis.call('HGET', KEYS[1], 'until') or '0')
 local lease = tonumber(redis.call('HGET', KEYS[1], 'lease') or '0')
 if until_at > now or lease > now then return 0 end
-redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'lease', now + 135)
+redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'lease', now + tonumber(ARGV[2]))
 return 2
 """
 FINISH = """
@@ -76,7 +77,8 @@ class ModelState:
 
     def acquire(self, model: str) -> bool:
         owner = uuid.uuid4().hex
-        result = self.command(ACQUIRE, model, owner)
+        lease_seconds = max(135, math.ceil(self.deadline - time.monotonic()) + 15)
+        result = self.command(ACQUIRE, model, owner, str(lease_seconds))
         if result == 2:
             self.owners[model] = owner
         return result != 0

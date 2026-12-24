@@ -81,8 +81,8 @@ class GeminiRetryTests(unittest.TestCase):
         self.run_with_statuses([200], schema=testcase.TestcaseResult, payload={"tests": []}, timeout_ms=45_000)
         self.assertEqual(self.timeout_ms, 45_000)
         self.run_with_statuses([200])
-        self.assertGreaterEqual(self.timeout_ms, 116_000)
-        self.assertLessEqual(self.timeout_ms, 120_000)
+        self.assertGreaterEqual(self.timeout_ms, 176_000)
+        self.assertLessEqual(self.timeout_ms, 180_000)
 
     def test_review_sends_zero_temperature_and_boundary_checklist(self):
         self.run_with_statuses([200])
@@ -189,7 +189,7 @@ class GeminiRetryTests(unittest.TestCase):
             ) as sleep:
                 review.call_gemini_review("key", "title", "", "+ line", deadline=350)
         self.assertEqual(call.call_count, 2)
-        self.assertEqual([item.args[5] for item in call.call_args_list], [220, 220])
+        self.assertEqual([item.args[5] for item in call.call_args_list], [280, 280])
         self.assertTrue(all(item.kwargs['attempts'] == 1 for item in call.call_args_list))
         sleep.assert_called_once_with(2)
 

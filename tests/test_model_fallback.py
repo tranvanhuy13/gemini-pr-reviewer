@@ -166,7 +166,7 @@ class ModelFallbackTests(unittest.TestCase):
     def test_budget_exhaustion_stops_before_next_model(self):
         with patch.object(review.time, "monotonic", return_value=100) as clock:
             def overloaded(**kwargs):
-                clock.return_value = 371
+                clock.return_value = 101 + review.review_total_seconds()
                 raise review.ModelUnavailable("gemini-4-hydrogen", "overloaded", 503)
             with patch.object(review, "call_gemini_review", side_effect=overloaded) as call:
                 result = self.run_review()
@@ -174,6 +174,22 @@ class ModelFallbackTests(unittest.TestCase):
         call.assert_called_once()
         self.progress.finish.assert_called_once_with(result)
         self.mocks["post_review"].assert_not_called()
+
+    def test_long_primary_timeout_leaves_time_for_fallback(self):
+        with patch.object(review, "review_total_seconds", return_value=1260), patch.object(
+            review.time, "monotonic", return_value=100,
+        ) as clock:
+            def respond(**kwargs):
+                if kwargs["model"] == review.MODEL_PRIORITY[0]:
+                    clock.return_value = 700
+                    raise review.ModelUnavailable(kwargs["model"], "timeout")
+                self.assertGreaterEqual(kwargs["deadline"] - clock.return_value, 600)
+                return review.ReviewResult(summary="Fallback")
+            with patch.object(review, "call_gemini_review", side_effect=respond) as call:
+                result = self.run_review()
+        self.assertEqual(result["status"], "reviewed")
+        self.assertEqual(result["model"], review.MODEL_PRIORITY[1])
+        self.assertEqual(call.call_count, 2)
 
     def test_lower_starting_model_never_moves_up(self):
         with patch.object(review, "call_gemini_review", side_effect=[
