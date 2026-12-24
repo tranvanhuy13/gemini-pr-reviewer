@@ -127,7 +127,18 @@ gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash
 
 Thông báo timeout, quá tải và chuyển model được cập nhật ngay trong cùng một comment tiến trình, thay thế trạng thái trước đó; bot không đăng thêm comment riêng cho từng lần fallback. Nếu thất bại, comment này giữ lý do cuối cùng.
 
-Với lệnh review, mỗi model có ngân sách chung tối đa 120 giây, bao gồm retry. Timeout cục bộ hoặc HTTP 504 chuyển sang model tiếp theo ngay, không gọi lại cùng model. Chỉ HTTP 503 được retry một lần sau 2 giây trong ngân sách còn lại. Timeout thực tế giảm theo thời gian còn lại và chừa một khoảng đệm nhỏ trước deadline. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
+Với lệnh review, ngân sách mỗi model mặc định bắt đầu từ 180 giây và tăng thêm 60 giây cho mỗi khối 5.000 token ước lượng sau khối đầu tiên, tối đa 600 giây, bao gồm retry. Token được ước lượng bằng số ký tự của system prompt và prompt thực gửi chia 3; đây không phải token count chính xác của model. Timeout cục bộ hoặc HTTP 504 chuyển sang model tiếp theo ngay, không gọi lại cùng model. Chỉ HTTP 503 được retry một lần sau 2 giây trong ngân sách còn lại. Timeout thực tế giảm theo thời gian còn lại và chừa một khoảng đệm nhỏ trước deadline. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
+
+Cấu hình thời gian bằng biến môi trường trên môi trường chạy bot:
+
+```env
+REVIEW_MODEL_SECONDS=180
+REVIEW_MODEL_TIMEOUTS={"gemini-4-hydrogen":300,"gemini-3.8-flash":240}
+REVIEW_TOTAL_SECONDS=1260
+```
+
+`REVIEW_MODEL_SECONDS` là ngân sách cơ sở chung; `REVIEW_MODEL_TIMEOUTS` là JSON ghi đè ngân sách cơ sở theo tên model. Phần thời gian theo kích thước prompt được cộng sau khi chọn ngân sách cơ sở, tổng mỗi model không vượt 600 giây và luôn giảm theo deadline còn lại. Giá trị không hợp lệ, bằng 0 hoặc âm dùng mặc định; không hỗ trợ chờ vô hạn. JSON sai hoặc giá trị override không phải số nguyên dương được bỏ qua. Nếu tăng ngân sách model, cần bố trí ngân sách tổng đủ cho model chính, fallback và đăng kết quả. Trên Vercel, deadline ngắn hơn vẫn có thể khiến fallback không đủ thời gian; muốn chờ nhiều phút cho từng model cần chạy CLI/server có thời gian sống tương ứng. Hết thời gian, comment tiến trình báo review có thể chưa hoàn tất và hướng dẫn kiểm tra PR trước khi gọi lại `@gwen review`.
+
 
 #### Khi Gemini trả phản hồi không dùng được
 
@@ -141,7 +152,7 @@ Bot kiểm tra trạng thái hoàn tất và cấu trúc phản hồi trước k
 
 Bot không gọi lại cùng model để sửa phản hồi, không nối hoặc tự vá JSON dở dang và không đăng review/approve từ các phản hồi trên. Với SDK hỗ trợ, automatic continuation được tắt để tránh tự gọi tiếp ngoài luồng fallback. Lỗi phản hồi không kích hoạt cooldown vì chưa đủ căn cứ kết luận model đang quá tải.
 
-Các lần fallback vẫn dùng chung ngân sách review 270 giây, gồm phần thời gian dành cho GitHub; chuyển model không đặt lại ngân sách. Nếu hết model hoặc hết thời gian, bot dừng và cập nhật lý do trong comment tiến trình hiện có. Không có kết quả review mới từ phản hồi bị loại. Quy tắc xử lý phản hồi của lệnh testcase giữ nguyên.
+Các lần fallback dùng chung ngân sách review mặc định 1.260 giây trên CLI/server, đủ cho hai lượt model tối đa 600 giây và 60 giây cho xử lý khác; trên Vercel ngân sách vẫn bị chặn ở 270 giây để phù hợp giới hạn function 300 giây; chuyển model không đặt lại ngân sách. Nếu hết model hoặc hết thời gian, bot dừng và cập nhật lý do trong comment tiến trình hiện có. Không có kết quả review mới từ phản hồi bị loại. Quy tắc xử lý phản hồi của lệnh testcase giữ nguyên.
 
 #### Đọc log lỗi review
 
@@ -153,7 +164,7 @@ Log phân biệt lỗi phản hồi với cost guard:
 
 Lỗi parse/validation không còn bị ghi nhầm thành “Cost guard chặn job”. Khi API trả được metadata, log ghi model, `finish_reason` và số token output/thinking để hỗ trợ chẩn đoán; không ghi nội dung phản hồi. Một lỗi `Unterminated string` chỉ xác nhận JSON không hoàn chỉnh, chưa đủ để kết luận đã hết thời gian hoặc chạm giới hạn output; cần đối chiếu `finish_reason` và log tương ứng.
 
-Khi cấu hình Redis REST, lệnh review ưu tiên model mạnh nhất từ `GEMINI_MODEL` trở xuống chưa bị tạm bỏ qua: quá tải 503 nghỉ 5 phút, timeout nghỉ 2 phút, hết quota ngày nghỉ 1 giờ rồi kiểm tra lại bằng yêu cầu review thực tế (API hiện chưa cung cấp giờ reset qua parser). Không dùng cron/probe định kỳ và không tự chạy lại yêu cầu cũ. Khi hết thời gian nghỉ, một request được thử phục hồi model; các request đồng thời chuyển xuống model tiếp theo. Khóa thử phục hồi tự hết hạn sau 135 giây nếu instance dừng. Nếu tất cả model đang nghỉ hoặc đang được thử phục hồi, bot báo để gọi lại sau.
+Khi cấu hình Redis REST, lệnh review ưu tiên model mạnh nhất từ `GEMINI_MODEL` trở xuống chưa bị tạm bỏ qua: quá tải 503 nghỉ 5 phút, timeout nghỉ 2 phút, hết quota ngày nghỉ 1 giờ rồi kiểm tra lại bằng yêu cầu review thực tế (API hiện chưa cung cấp giờ reset qua parser). Không dùng cron/probe định kỳ và không tự chạy lại yêu cầu cũ. Khi hết thời gian nghỉ, một request được thử phục hồi model; các request đồng thời chuyển xuống model tiếp theo. Khóa thử phục hồi tự hết hạn sau thời gian còn lại của lượt review cộng 15 giây (tối thiểu 135 giây) nếu instance dừng. Nếu tất cả model đang nghỉ hoặc đang được thử phục hồi, bot báo để gọi lại sau.
 
 Trạng thái được lưu chung giữa các instance, tách theo API key, namespace và `VERCEL_ENV`. Đây là trạng thái quan sát gần nhất, không bảo đảm model sẽ khả dụng ở lần gọi kế tiếp. Nếu Redis chưa được cấu hình hoặc gặp lỗi, review tiếp tục fallback thông thường từ model ưu tiên; không có bộ nhớ cooldown dùng chung trong trường hợp đó. Lệnh testcase không dùng trạng thái này. Danh sách model là allowlist của ứng dụng; khả năng truy cập, quota và chi phí phụ thuộc tài khoản Google.
 
@@ -211,7 +222,7 @@ Repo này chỉ chạy review qua GitHub App, không còn workflow review GitHub
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có hàng đợi bền vững hay cơ chế tự chạy lại toàn bộ job. HTTP 202 chỉ xác nhận đã nhận tác vụ.
 
-Lệnh review dùng ngân sách 270 giây cho đọc PR, artifact, trạng thái model và gọi/chuyển model; lời gọi model kết thúc trước deadline này 20 giây để chừa thời gian đăng kết quả lên GitHub. Testcase giữ ngân sách 210 giây và timeout riêng 45 giây/lượt. Timeout I/O giảm theo thời gian còn lại; không bắt đầu gọi model khi còn dưới 5 giây. Function Vercel có giới hạn 300 giây; cleanup comment có ngân sách riêng 12 giây. Đây là deadline hợp tác qua timeout I/O, không phải worker có cơ chế cưỡng chế dừng; instance dừng đột ngột có thể để lại comment trạng thái cũ. Không có job nền cập nhật sau khi instance dừng. Xem Logs trên Vercel để chẩn đoán.
+Lệnh review dùng ngân sách cấu hình qua `REVIEW_TOTAL_SECONDS` (mặc định 1.260 giây, tối đa 3.600 giây) cho đọc PR, artifact, trạng thái model và gọi/chuyển model; lời gọi model kết thúc trước deadline này 20 giây để chừa thời gian đăng kết quả lên GitHub. Testcase giữ ngân sách 210 giây và timeout riêng 45 giây/lượt. Timeout I/O giảm theo thời gian còn lại; không bắt đầu gọi model khi còn dưới 5 giây. Với `VERCEL=1`, ngân sách review luôn bị chặn ở 270 giây vì function trong `vercel.json` có giới hạn 300 giây; cleanup comment có ngân sách riêng 12 giây. Đây là deadline hợp tác qua timeout I/O, không phải worker có cơ chế cưỡng chế dừng; instance dừng đột ngột có thể để lại comment trạng thái cũ. Không có job nền cập nhật sau khi instance dừng. Xem Logs trên Vercel để chẩn đoán.
 
 Để bật cooldown giữa các request trên Vercel, tạo/kết nối Redis có REST API tương thích Upstash, thêm URL và token ở trên vào môi trường deployment rồi redeploy. Không đưa token vào repository. Kiểm tra hai lần gọi review liên tiếp khi model trả 503: lần sau phải bỏ qua model đó trong 5 phút. Không cần cấu hình Vercel Cron. Chỉ tạo PR này chưa cấp phát Redis hoặc cập nhật biến môi trường của deployment.
 

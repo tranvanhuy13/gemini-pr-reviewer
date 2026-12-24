@@ -151,7 +151,7 @@ class ReviewProgress:
             message = f"ℹ️ **Không có diff phù hợp cho {self.task}.** Tác vụ đã kết thúc."
         elif status == "budget_exhausted":
             message = ("⏱️ **Đã dừng vì hết thời gian xử lý cho phép.** "
-                       "Không tiếp tục chuyển model. Kiểm tra kết quả trên PR trước khi gọi lại.")
+                       "Không tiếp tục chuyển model. Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `@gwen review`.")
         else:
             message = "ℹ️ Tác vụ đã kết thúc. Kiểm tra kết quả và comment trạng thái trên PR."
         self._update(f"{message}\n\nThời gian xử lý: {time.monotonic() - self.started:.0f} giây.")

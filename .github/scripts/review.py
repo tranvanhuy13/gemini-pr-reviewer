@@ -39,8 +39,8 @@ MAX_EST_INPUT_TOKENS = 40_000
 MAX_OUTPUT_TOKENS = 4_096
 ResultModel = TypeVar("ResultModel", bound=BaseModel)
 REVIEW_BUDGET_SECONDS = 210
-REVIEW_TOTAL_SECONDS = 270
-REVIEW_MODEL_SECONDS = 120
+REVIEW_TOTAL_SECONDS = 1260
+REVIEW_MODEL_SECONDS = 180
 MODEL_ATTEMPTS = 2
 MODEL_TIMEOUT_MS = 15_000
 
@@ -59,6 +59,36 @@ class InvalidModelResponse(ValueError):
 
 class CostGuardError(ValueError):
     pass
+
+
+def configured_seconds(name: str, default: int, maximum: int) -> int:
+    """Invalid, zero and infinite budgets never disable the deadline."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return min(value, maximum) if value > 0 else default
+
+
+def review_total_seconds() -> int:
+    seconds = configured_seconds("REVIEW_TOTAL_SECONDS", REVIEW_TOTAL_SECONDS, 3600)
+    # Match vercel.json: leave time for webhook setup and progress cleanup.
+    return min(seconds, 270) if os.getenv("VERCEL") == "1" else seconds
+
+
+def review_model_seconds(model: str, prompt: str) -> int:
+    base = configured_seconds("REVIEW_MODEL_SECONDS", REVIEW_MODEL_SECONDS, 600)
+    # Per-model values are base budgets; input size adds time up to the same cap.
+    try:
+        overrides = json.loads(os.getenv("REVIEW_MODEL_TIMEOUTS", "{}"))
+        override = overrides.get(model) if isinstance(overrides, dict) else None
+        if type(override) is int and override > 0:
+            base = min(override, 600)
+    except (ValueError, TypeError):
+        pass
+    estimated_tokens = (len(SYSTEM_PROMPT) + len(prompt) + 2) // 3
+    extra = max(0, (estimated_tokens - 1) // 5000) * 60
+    return min(base + extra, 600)
 
 
 def request_timeout(deadline: float | None, maximum: float) -> float:
@@ -321,14 +351,15 @@ def call_gemini_review(
     deadline: float | None = None,
 ) -> ReviewResult:
     user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
-    model_deadline = time.monotonic() + REVIEW_MODEL_SECONDS
+    model_seconds = review_model_seconds(model, user_prompt)
+    model_deadline = time.monotonic() + model_seconds
     if deadline is not None:
         model_deadline = min(model_deadline, deadline)
     for attempt in range(2):
         try:
             return call_gemini_json(
                 api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, model_deadline,
-                temperature=0, attempts=1, timeout_ms=120_000,
+                temperature=0, attempts=1, timeout_ms=model_seconds * 1000,
             )
         except ModelUnavailable as exc:
             if exc.http_status != 503 or attempt or request_timeout(model_deadline, 120) < 7:
@@ -353,7 +384,7 @@ def call_gemini_json(
     enforce_zero_cost_guard(model, system_prompt + user_prompt)
 
     if deadline is not None:
-        remaining = request_timeout(deadline, REVIEW_BUDGET_SECONDS)
+        remaining = request_timeout(deadline, timeout_ms / 1000 * attempts + 3)
         # Reserve up to 3 seconds for the SDK retry delay including jitter.
         if remaining < 5:
             raise ReviewBudgetExceeded()
@@ -629,7 +660,7 @@ def run_pr_review(
     request_comment_id: int | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
-    deadline = time.monotonic() + REVIEW_TOTAL_SECONDS
+    deadline = time.monotonic() + review_total_seconds()
     with ReviewProgress(repo, pr_number, github_headers(github_token), model, request_comment_id) as progress:
         try:
             result = _run_pr_review(
