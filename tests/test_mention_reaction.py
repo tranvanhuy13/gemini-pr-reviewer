@@ -14,7 +14,10 @@ class MentionReactionTests(unittest.TestCase):
     review_payload = test_vercel_app.VercelAppTests.review_payload
 
     def setUp(self):
-        env = patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "test-secret", "GEMINI_API_KEY": "test-key"})
+        env = patch.dict(os.environ, {
+            "GITHUB_WEBHOOK_SECRET": "test-secret", "GEMINI_API_KEY": "test-key",
+            "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": "",
+        })
         env.start()
         self.addCleanup(env.stop)
         self.client = TestClient(entrypoint.app)

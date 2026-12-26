@@ -6,6 +6,7 @@ COPY github-app/requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
 COPY github-app/app.py .
+COPY .github/scripts/job_admission.py .
 COPY .github/scripts/review.py .
 COPY .github/scripts/review_model_state.py .
 COPY .github/scripts/review_context.py .

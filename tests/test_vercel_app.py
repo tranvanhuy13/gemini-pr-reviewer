@@ -15,7 +15,10 @@ class VercelAppTests(unittest.TestCase):
         reaction = patch.object(entrypoint.github_app, "_react_to_mention")
         reaction.start()
         self.addCleanup(reaction.stop)
-        self.env = patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "test-secret"})
+        self.env = patch.dict(os.environ, {
+            "GITHUB_WEBHOOK_SECRET": "test-secret",
+            "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": "",
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
         self.client = TestClient(entrypoint.app)
