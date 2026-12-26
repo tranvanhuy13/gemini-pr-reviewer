@@ -195,9 +195,11 @@ Cấu hình các biến môi trường cho Production/Preview:
 | --- | --- |
 | `GEMINI_API_KEY` | API key từ Google AI Studio |
 | `GEMINI_MODEL` | Model ưu tiên; mặc định `gemini-4-hydrogen` |
-| `UPSTASH_REDIS_REST_URL` | Tùy chọn: HTTPS REST URL của Redis dùng chung cho trạng thái model review |
+| `UPSTASH_REDIS_REST_URL` | Tùy chọn: HTTPS REST URL của Redis dùng chung cho trạng thái model review và điều phối job review/testcase |
 | `UPSTASH_REDIS_REST_TOKEN` | Token có quyền đọc/ghi và EVAL của Redis REST; chỉ lưu trong biến môi trường server |
 | `REVIEW_MODEL_STATE_NAMESPACE` | Tùy chọn: mặc định `gwen-review`; dùng cùng namespace cho các deployment cùng quota, khác namespace cho các project/quota khác nhau |
+| `GWEN_JOB_NAMESPACE` | Mặc định `gwen-jobs`; cùng Redis và namespace chia sẻ giới hạn job, chống trùng và khóa PR/lệnh, kể cả khác API key hoặc môi trường deployment |
+| `GWEN_JOB_MAX_CONCURRENCY` | Tổng job review + testcase đồng thời trong namespace; mặc định `2`, số nguyên từ `1` đến `100`; mọi instance dùng cùng giá trị |
 | `GEMINI_TESTCASE_MODEL` | Model ưu tiên riêng cho `tc`/`test`/`testcase`; mặc định `gemini-3.5-flash-lite`, phải thuộc allowlist |
 | `ALLOWED_USERS` | Danh sách GitHub login được gọi bot, cách nhau bằng dấu phẩy; mặc định `tranvanhuy13` |
 | `GITHUB_APP_ID` | ID của GitHub App đang sử dụng |
@@ -221,6 +223,33 @@ Repo này chỉ chạy review qua GitHub App, không còn workflow review GitHub
 ## Giới hạn vận hành
 
 Review dùng FastAPI `BackgroundTasks` trong cùng lần gọi function, chưa có hàng đợi bền vững hay cơ chế tự chạy lại toàn bộ job. HTTP 202 chỉ xác nhận đã nhận tác vụ.
+
+### Nhiều nơi gọi bot cùng lúc
+
+Khi có cả URL và token Redis REST, webhook dùng Lua/EVAL để kiểm tra và giữ suất xử lý nguyên tử trước khi lên lịch job. Các instance dùng cùng Redis và `GWEN_JOB_NAMESPACE` có chung các quy tắc:
+
+- Tối đa `GWEN_JOB_MAX_CONCURRENCY` job review/testcase hoạt động, mặc định 2. PR khác nhau có thể chạy song song trong giới hạn này.
+- Cùng PR và cùng lệnh chỉ có một job hoạt động. Alias review/rv dùng chung khóa review; testcase/tc/test dùng chung khóa testcase. Review và testcase trên một PR có thể chạy song song nếu còn suất.
+- Comment gọi thêm khi cùng PR/lệnh đang bận nhận liên kết về comment yêu cầu đang chạy. Nếu đã hết suất toàn hệ thống, bot báo bận. Cả hai trường hợp **không xếp hàng**; cần đợi rồi gọi lại bằng comment mới.
+- Khóa chống trùng dùng repository + comment ID, giữ 24 giờ cho cả yêu cầu được nhận và bị báo bận. Gửi lại cùng webhook trong khoảng này trả `duplicate`, không gọi model hoặc đăng lại thông báo. Comment mới vẫn chịu khóa PR và giới hạn chung.
+- Job giải phóng suất trong `finally`, kể cả khi handler lỗi. Khóa có owner riêng; job cũ không thể xóa khóa của job mới. Lease được tính bằng ngân sách xử lý của loại job cộng 120 giây, được kiểm tra và làm mới ngay trước khi handler bắt đầu. Task chờ thread pool đến hết lease không được chạy model.
+
+Ví dụ cấu hình, dùng cùng giá trị trên các deployment chia sẻ quota:
+
+```env
+GWEN_JOB_NAMESPACE=gwen-shared-quota
+GWEN_JOB_MAX_CONCURRENCY=2
+```
+
+Admission không tự tách theo API key hoặc `VERCEL_ENV`: các key/môi trường dùng chung quota cần dùng chung namespace. Chỉ đặt namespace khác khi muốn tách nhóm xử lý độc lập. Giới hạn số job không thay thế giới hạn request/token theo phút của Gemini; nhiều job vẫn có thể gặp 429. Cooldown model review hiện có giữ nguyên phạm vi cấu hình riêng.
+
+Nếu cả URL và token Redis đều chưa cấu hình, bot giữ cách chạy cũ (`unmanaged` trong log), **không có giới hạn hay chống trùng dùng chung**. Nếu đã khai báo ít nhất một biến Redis nhưng cấu hình thiếu một phần, giới hạn không hợp lệ hoặc Redis lỗi, webhook trả HTTP 503 với `Retry-After: 15`, không lên lịch job mới. Nếu không xác nhận lại được lease trước khi chạy, job dừng và cố đăng thông báo. Không tự chuyển sang bộ đếm trong RAM vì mỗi instance có bộ nhớ riêng.
+
+Đây là điều phối tiếp nhận, chưa phải queue/worker bền vững: instance dừng sau khi giữ suất có thể làm mất job, lease tự hết hạn nhưng không tự chạy lại. Redis có thể đã lưu receipt dù lời gọi EVAL bị timeout; lần gửi lại cùng comment sẽ bị coi là trùng để tránh xử lý hai lần. Tương tự, thông báo bận có thể không được đăng nếu instance dừng hoặc GitHub lỗi. Kiểm tra PR/log rồi dùng comment mới khi cần; không tự retry thao tác ghi kết quả chưa rõ đã thành công hay chưa.
+
+Lease không có heartbeat, không cưỡng chế dừng handler và không bảo đảm loại trừ nếu một process bị treo hoặc chạy vượt cả ngân sách cộng phần đệm. Cần worker có quản lý vòng đời, hàng đợi bền vững và cơ chế điều tiết request/token để triển khai bước tiếp theo. Log admission ghi repo/PR, loại job, comment ID và trạng thái; không ghi token Redis.
+
+### Deadline và cooldown model
 
 Lệnh review dùng ngân sách cấu hình qua `REVIEW_TOTAL_SECONDS` (mặc định 1.260 giây, tối đa 3.600 giây) cho đọc PR, artifact, trạng thái model và gọi/chuyển model; lời gọi model kết thúc trước deadline này 20 giây để chừa thời gian đăng kết quả lên GitHub. Testcase giữ ngân sách 210 giây và timeout riêng 45 giây/lượt. Timeout I/O giảm theo thời gian còn lại; không bắt đầu gọi model khi còn dưới 5 giây. Với `VERCEL=1`, ngân sách review luôn bị chặn ở 270 giây vì function trong `vercel.json` có giới hạn 300 giây; cleanup comment có ngân sách riêng 12 giây. Đây là deadline hợp tác qua timeout I/O, không phải worker có cơ chế cưỡng chế dừng; instance dừng đột ngột có thể để lại comment trạng thái cũ. Không có job nền cập nhật sau khi instance dừng. Xem Logs trên Vercel để chẩn đoán.
 
@@ -256,6 +285,7 @@ Cấu trúc chính:
 app.py                          Entrypoint Vercel
 vercel.json                     Cấu hình đóng gói và thời gian function
 github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và gọi review
+.github/scripts/job_admission.py   Chống trùng, khóa PR/lệnh và giới hạn job qua Redis REST
 .github/scripts/review.py       Gemini, fallback, tạo review và suggestions
 .github/scripts/review_context.py   Context PR và Actions artifacts
 .github/scripts/review_progress.py  Comment tiến trình và cleanup

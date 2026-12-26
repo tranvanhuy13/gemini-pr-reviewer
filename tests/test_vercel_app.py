@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import fnmatch
 import json
 import os
 import unittest
@@ -10,12 +11,31 @@ from fastapi.testclient import TestClient
 import app as entrypoint
 
 
+class VercelPackagingTests(unittest.TestCase):
+    def test_include_files_fits_schema_and_covers_runtime_modules(self):
+        config = json.loads((entrypoint.ROOT / 'vercel.json').read_text(encoding='utf-8'))
+        pattern = config['functions']['app.py']['includeFiles']
+        # Vercel's schema rejects longer strings before any build starts.
+        self.assertLessEqual(len(pattern), 256)
+        alternatives = pattern[1:-1].split(',') if pattern.startswith('{') and pattern.endswith('}') else [pattern]
+        required = [entrypoint.ROOT / 'github-app' / 'app.py',
+                    *(entrypoint.ROOT / '.github' / 'scripts').glob('*.py')]
+        for path in required:
+            relative = path.relative_to(entrypoint.ROOT).as_posix()
+            with self.subTest(module=relative):
+                self.assertTrue(any(fnmatch.fnmatchcase(relative, item) for item in alternatives),
+                                f'Runtime module missing from includeFiles: {relative}')
+
+
 class VercelAppTests(unittest.TestCase):
     def setUp(self):
         reaction = patch.object(entrypoint.github_app, "_react_to_mention")
         reaction.start()
         self.addCleanup(reaction.stop)
-        self.env = patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "test-secret"})
+        self.env = patch.dict(os.environ, {
+            "GITHUB_WEBHOOK_SECRET": "test-secret",
+            "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": "",
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
         self.client = TestClient(entrypoint.app)

@@ -8,8 +8,13 @@ import time
 import jwt
 import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
-from review import CostGuardError, DEFAULT_GEMINI_MODEL, github_headers, post_status_comment, run_pr_review
+from job_admission import AdmissionUnavailable, JobAdmission
+from review import (
+    CostGuardError, DEFAULT_GEMINI_MODEL, REVIEW_BUDGET_SECONDS, github_headers,
+    post_status_comment, review_total_seconds, run_pr_review,
+)
 from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -183,6 +188,47 @@ def _handle_invalid_command_job(repo, pr_number, installation_id, request_commen
         logger.exception("Không thể đăng hướng dẫn lệnh cho %s#%s", repo, pr_number)
 
 
+def _handle_admission_notice(repo, pr_number, installation_id, comment_id, task, status, active_comment_id=0):
+    if status == 'pr_busy':
+        message = (
+            f"Đã có yêu cầu {task} đang xử lý trên PR này. "
+            f"[Theo dõi yêu cầu đang chạy](https://github.com/{repo}/pull/{pr_number}"
+            f"#issuecomment-{active_comment_id}). Yêu cầu mới không được xếp hàng; "
+            "hãy đợi kết quả trước khi gọi lại."
+        )
+    elif status == 'busy':
+        message = (
+            "Gwen đang bận: đã đạt giới hạn tác vụ chạy đồng thời. "
+            "Yêu cầu này chưa được chạy và không được xếp hàng. Hãy gọi lại bằng comment mới sau."
+        )
+    else:
+        message = (
+            "Yêu cầu chưa được chạy vì không xác nhận được suất xử lý còn hiệu lực. "
+            "Hãy kiểm tra trạng thái trên PR trước khi gọi lại bằng comment mới."
+        )
+    try:
+        token = _get_installation_token(installation_id)
+        _react_to_mention(repo, comment_id, token)
+        post_status_comment(repo, pr_number, github_headers(token), message, comment_id, task=task)
+    except Exception:
+        logger.exception("Không thể báo trạng thái điều phối cho %s#%s", repo, pr_number)
+
+
+def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comment_id, task):
+    try:
+        try:
+            ready = admission.start()
+        except AdmissionUnavailable:
+            logger.warning("Không xác nhận được suất xử lý cho %s#%s", repo, pr_number)
+            ready = False
+        if ready:
+            handler(repo, pr_number, installation_id, comment_id)
+        else:
+            _handle_admission_notice(repo, pr_number, installation_id, comment_id, task, 'expired')
+    finally:
+        admission.release()
+
+
 @app.post("/webhook", status_code=202)
 async def webhook(
     request: Request,
@@ -226,16 +272,46 @@ async def webhook(
         raise HTTPException(status_code=400, detail="Thiếu thông tin repo, PR hoặc installation.id")
 
     comment_id = (data.get("comment") or {}).get("id")
-    comment_id = comment_id if isinstance(comment_id, int) else None
+    comment_id = comment_id if type(comment_id) is int and comment_id > 0 else None
     if not review_match and not testcase_match:
         background_tasks.add_task(
             _handle_invalid_command_job, repo, int(pr_number), int(installation_id), comment_id,
         )
         return {"status": "queued", "reason": "invalid_command", "repo": repo, "pr_number": str(pr_number)}
-    background_tasks.add_task(
-        # One job per comment: the first recognized command selects the mode.
-        (_handle_testcase_job if testcase_match and (
-            not review_match or testcase_match.start() < review_match.start()
-        ) else _handle_review_job), repo, int(pr_number), int(installation_id), comment_id,
+    # One job per comment: the first recognized command selects the mode.
+    task = ('testcase' if testcase_match and (
+        not review_match or testcase_match.start() < review_match.start()
+    ) else 'review')
+    handler = _handle_testcase_job if task == 'testcase' else _handle_review_job
+    admission = JobAdmission(
+        repo, int(pr_number), task, comment_id,
+        REVIEW_BUDGET_SECONDS if task == 'testcase' else review_total_seconds(),
     )
+    try:
+        decision = await run_in_threadpool(admission.admit)
+    except AdmissionUnavailable:
+        logger.warning("Shared job admission unavailable; webhook not scheduled")
+        raise HTTPException(
+            status_code=503, detail="Không thể xác nhận suất xử lý; yêu cầu chưa được lên lịch.",
+            headers={"Retry-After": "15"},
+        ) from None
+    logger.info(
+        "Job admission %s#%s task=%s comment=%s status=%s",
+        repo, pr_number, task, comment_id, decision.status,
+    )
+    if decision.status == 'duplicate':
+        return {"status": "duplicate", "repo": repo, "pr_number": str(pr_number)}
+    if decision.status in ('busy', 'pr_busy'):
+        background_tasks.add_task(
+            _handle_admission_notice, repo, int(pr_number), int(installation_id), comment_id,
+            task, decision.status, decision.active_comment_id,
+        )
+        return {"status": decision.status, "repo": repo, "pr_number": str(pr_number)}
+    if decision.status == 'accepted':
+        background_tasks.add_task(
+            _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
+        )
+    else:
+        # Preserve existing operation when Redis is intentionally not configured.
+        background_tasks.add_task(handler, repo, int(pr_number), int(installation_id), comment_id)
     return {"status": "queued", "repo": repo, "pr_number": str(pr_number)}
