@@ -139,7 +139,11 @@ class ReviewStateIntegrationTests(unittest.TestCase):
             review, 'call_gemini_review', return_value=review.ReviewResult(summary='OK'),
         ) as call:
             self.run_review()
-        self.assertEqual(call.call_args.kwargs['deadline'], 100 + review.review_total_seconds() - 20)
+        total_deadline = 100 + review.review_total_seconds()
+        with patch.object(review.time, 'monotonic', return_value=100):
+            self.assertEqual(call.call_args.kwargs['deadline'],
+                             review.review_attempt_deadline(total_deadline, reserve_fallback=True))
+        self.assertLess(call.call_args.kwargs['deadline'], total_deadline - 30)
 
     def test_unexpected_model_error_releases_recovery_lease(self):
         with patch.object(review, 'ModelState') as state, patch.object(

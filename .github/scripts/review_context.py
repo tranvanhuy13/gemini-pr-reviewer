@@ -92,11 +92,12 @@ def download_artifact(repo: str, artifact_id: int, headers: dict, timeout: float
     return bytes(data)
 
 
-def get_artifact_context(repo: str, pr_info: dict, headers: dict) -> ArtifactContext:
+def get_artifact_context(repo: str, pr_info: dict, headers: dict, deadline: float | None = None) -> ArtifactContext:
     """Inspect a bounded set of runs for this exact head SHA; degrade gracefully."""
     result: ArtifactContext = {"reports": [], "notes": []}
     head = pr_info["head"]
-    deadline = time.monotonic() + 20
+    local_deadline = time.monotonic() + 20
+    deadline = min(deadline, local_deadline) if deadline is not None else local_deadline
 
     def timeout():
         remaining = deadline - time.monotonic()

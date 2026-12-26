@@ -6,6 +6,7 @@ import time
 import requests
 
 logger = logging.getLogger(__name__)
+REVIEW_RESULT_RESERVE_SECONDS = 30
 ANIMATION_URL = (
     "https://raw.githubusercontent.com/tranvanhuy13/gwen-reviewer/"
     "main/assets/gwen-loading.png"
@@ -13,7 +14,7 @@ ANIMATION_URL = (
 
 
 class ReviewProgress:
-    def __init__(self, repo, pr_number, headers, model, request_comment_id=None, task="review"):
+    def __init__(self, repo, pr_number, headers, model, request_comment_id=None, task="review", deadline=None):
         self.repo = repo
         self.pr_number = pr_number
         self.headers = headers
@@ -25,6 +26,13 @@ class ReviewProgress:
         self.terminal_attempted = False
         self.status_comment_ids = set()
         self.started = time.monotonic()
+        self.deadline = deadline
+
+    def _timeout(self, loading=False):
+        if self.deadline is None:
+            return 10
+        cutoff = self.deadline - (REVIEW_RESULT_RESERVE_SECONDS if loading else 0)
+        return max(0, min(10, cutoff - time.monotonic()))
 
     def _body(self, message, loading=False):
         body = "### 🤖 Gwen\n\n"
@@ -44,12 +52,15 @@ class ReviewProgress:
         return body
 
     def __enter__(self):
+        timeout = self._timeout(loading=True)
+        if timeout <= 0:
+            return self
         try:
             response = requests.post(
                 f"https://api.github.com/repos/{self.repo}/issues/{self.pr_number}/comments",
                 headers=self.headers,
                 json={"body": self._body(f"Đã nhận yêu cầu. Model ưu tiên: `{self.model}`.", loading=True)},
-                timeout=10,
+                timeout=timeout,
             )
             response.raise_for_status()
             comment_id = response.json().get("id")
@@ -63,10 +74,13 @@ class ReviewProgress:
     def _update(self, message, loading=False):
         if self.comment_id is None:
             return
+        timeout = self._timeout(loading)
+        if timeout <= 0:
+            return
         try:
             response = requests.patch(
                 f"https://api.github.com/repos/{self.repo}/issues/comments/{self.comment_id}",
-                headers=self.headers, json={"body": self._body(message, loading)}, timeout=10,
+                headers=self.headers, json={"body": self._body(message, loading)}, timeout=timeout,
             )
             response.raise_for_status()
         except requests.RequestException:
@@ -150,8 +164,9 @@ class ReviewProgress:
         elif status == "skipped":
             message = f"ℹ️ **Không có diff phù hợp cho {self.task}.** Tác vụ đã kết thúc."
         elif status == "budget_exhausted":
-            message = ("⏱️ **Đã dừng vì hết thời gian xử lý cho phép.** "
-                       "Không tiếp tục chuyển model. Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `@gwen review`.")
+            message = ("⏱️ **Đã dừng vì thời gian còn lại không đủ cho lượt phân tích tiếp theo.** "
+                       "Bot giữ thời gian để công bố trạng thái và không tiếp tục chuyển model. "
+                       "Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `@gwen review`.")
         else:
             message = "ℹ️ Tác vụ đã kết thúc. Kiểm tra kết quả và comment trạng thái trên PR."
         self._update(f"{message}\n\nThời gian xử lý: {time.monotonic() - self.started:.0f} giây.")

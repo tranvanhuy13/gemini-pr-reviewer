@@ -128,6 +128,7 @@ def _handle_review_job(
             gemini_api_key=gemini_api_key,
             model=GEMINI_MODEL,
             request_comment_id=request_comment_id,
+            deadline=started + review_total_seconds(),
         )
         logger.info(
             "Kết quả review %s#%s sau %.1fs -> %s",
