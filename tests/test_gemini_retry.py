@@ -226,8 +226,9 @@ class GeminiRetryTests(unittest.TestCase):
 
     def test_insufficient_budget_does_not_call_model(self):
         with patch.object(review.time, "monotonic", return_value=100), patch.object(review.genai, "Client") as client:
-            with self.assertRaises(review.ReviewBudgetExceeded):
+            with self.assertRaises(review.ModelUnavailable) as caught:
                 review.call_gemini_review("key", "title", "", "+ line", deadline=104)
+        self.assertEqual(caught.exception.reason, 'timeout')
         client.assert_not_called()
 
 

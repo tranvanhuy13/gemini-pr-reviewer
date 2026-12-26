@@ -13,7 +13,7 @@ from google.genai import errors, types
 from pydantic import BaseModel, Field, ValidationError
 
 from review_context import get_artifact_context
-from review_progress import ReviewProgress
+from review_progress import REVIEW_RESULT_RESERVE_SECONDS, ReviewProgress
 from review_model_state import ModelState
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,8 @@ ResultModel = TypeVar("ResultModel", bound=BaseModel)
 REVIEW_BUDGET_SECONDS = 210
 REVIEW_TOTAL_SECONDS = 1260
 REVIEW_MODEL_SECONDS = 180
+REVIEW_MIN_MODEL_SECONDS = 15
+REVIEW_FALLBACK_SETUP_SECONDS = 30
 MODEL_ATTEMPTS = 2
 MODEL_TIMEOUT_MS = 15_000
 
@@ -98,6 +100,20 @@ def request_timeout(deadline: float | None, maximum: float) -> float:
     if remaining <= 0:
         raise ReviewBudgetExceeded()
     return min(maximum, remaining)
+
+
+def review_attempt_deadline(deadline: float, reserve_fallback: bool = False) -> float:
+    """Keep publication time and, when feasible, one comparable fallback slot."""
+    now = time.monotonic()
+    cutoff = deadline - REVIEW_RESULT_RESERVE_SECONDS
+    remaining = cutoff - now
+    if remaining < REVIEW_MIN_MODEL_SECONDS:
+        raise ReviewBudgetExceeded()
+    if reserve_fallback and remaining >= 2 * REVIEW_MIN_MODEL_SECONDS + REVIEW_FALLBACK_SETUP_SECONDS:
+        # Only the first actual model attempt splits time. Fast failures may
+        # still reach further models; a fallback may use all remaining time.
+        return now + (remaining - REVIEW_FALLBACK_SETUP_SECONDS) / 2
+    return cutoff
 
 
 class DailyQuotaExceeded(Exception):
@@ -362,9 +378,13 @@ def call_gemini_review(
                 temperature=0, attempts=1, timeout_ms=model_seconds * 1000,
             )
         except ModelUnavailable as exc:
-            if exc.http_status != 503 or attempt or request_timeout(model_deadline, 120) < 7:
+            if exc.http_status != 503 or attempt or model_deadline - time.monotonic() < 7:
                 raise
             time.sleep(2)
+        except ReviewBudgetExceeded as exc:
+            # This is the per-model deadline (including its retry), not proof
+            # that the whole review has exhausted its reserved fallback time.
+            raise ModelUnavailable(model, "timeout") from exc
         except (IncompleteModelResponse, InvalidModelResponse, json.JSONDecodeError, ValidationError) as exc:
             reason = "incomplete_response" if isinstance(exc, IncompleteModelResponse) else "invalid_response"
             logger.warning("Review response rejected model=%s reason=%s error_type=%s",
@@ -658,10 +678,14 @@ def run_pr_review(
     gemini_api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
     request_comment_id: int | None = None,
+    *, deadline: float | None = None,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
-    deadline = time.monotonic() + review_total_seconds()
-    with ReviewProgress(repo, pr_number, github_headers(github_token), model, request_comment_id) as progress:
+    local_deadline = time.monotonic() + review_total_seconds()
+    deadline = min(deadline, local_deadline) if deadline is not None else local_deadline
+    with ReviewProgress(
+        repo, pr_number, github_headers(github_token), model, request_comment_id, deadline=deadline,
+    ) as progress:
         try:
             result = _run_pr_review(
                 repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
@@ -679,9 +703,10 @@ def _run_pr_review(
     repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
 ) -> dict:
     headers = github_headers(github_token)
-    pr_info = get_pr_info(repo, pr_number, headers, deadline=deadline)
+    preparation_deadline = deadline - REVIEW_RESULT_RESERVE_SECONDS - REVIEW_MIN_MODEL_SECONDS
+    pr_info = get_pr_info(repo, pr_number, headers, deadline=preparation_deadline)
     commit_sha = pr_info["head"]["sha"]
-    files = get_pr_files(repo, pr_number, headers, deadline=deadline)
+    files = get_pr_files(repo, pr_number, headers, deadline=preparation_deadline)
 
     diff_text, valid_hunks_by_file = build_diff_payload(files)
     if not diff_text.strip():
@@ -690,19 +715,28 @@ def _run_pr_review(
 
     enforce_zero_cost_guard(model, diff_text)
     progress.phase("Đang đọc description và artifact của PR trước khi gửi context cho Gemini.")
-    artifact_context = get_artifact_context(repo, pr_info, headers)
+    artifact_context = get_artifact_context(repo, pr_info, headers, deadline=preparation_deadline)
     candidates = MODEL_PRIORITY[MODEL_PRIORITY.index(model):]
     state = ModelState(gemini_api_key, deadline)
     skipped = []
     last_unavailable = None
+    attempted = 0
     for index, candidate in enumerate(candidates):
-        request_timeout(deadline, REVIEW_BUDGET_SECONDS)
+        review_attempt_deadline(deadline)
         if not state.acquire(candidate):
             skipped.append(candidate)
             progress.phase(f"`{candidate}` đang tạm nghỉ hoặc được thử phục hồi; đang chọn model tiếp theo.")
             continue
         progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code…")
         try:
+            attempt_deadline = review_attempt_deadline(
+                deadline, reserve_fallback=attempted == 0 and index + 1 < len(candidates),
+            )
+            attempted += 1
+            logger.info(
+                "Review attempt model=%s attempt=%s budget_seconds=%.1f remaining_seconds=%.1f",
+                candidate, attempted, attempt_deadline - time.monotonic(), deadline - time.monotonic(),
+            )
             review = call_gemini_review(
                 api_key=gemini_api_key,
                 pr_title=pr_info.get("title", ""),
@@ -710,7 +744,7 @@ def _run_pr_review(
                 diff_text=diff_text,
                 model=candidate,
                 artifact_context=artifact_context,
-                deadline=deadline - 20,
+                deadline=attempt_deadline,
             )
         except DailyQuotaExceeded:
             state.failure(candidate, "daily_quota")

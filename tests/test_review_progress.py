@@ -10,6 +10,35 @@ from review_progress import ANIMATION_URL, ReviewProgress
 
 
 class ReviewProgressTests(unittest.TestCase):
+    def test_loading_updates_preserve_terminal_budget(self):
+        with patch('review_progress.time.monotonic', return_value=100) as clock:
+            with ReviewProgress('owner/repo', 1, {}, 'model', deadline=200) as progress:
+                clock.return_value = 175
+                progress.phase('Must not spend publication time')
+                self.update.assert_not_called()
+                clock.return_value = 195
+                progress.finish({'status': 'budget_exhausted'})
+        self.update.assert_called_once()
+        self.assertEqual(self.update.call_args.kwargs['timeout'], 5)
+
+    def test_progress_requests_are_clipped_and_skipped_after_deadline(self):
+        with patch('review_progress.time.monotonic', return_value=100) as clock:
+            with ReviewProgress('owner/repo', 1, {}, 'model', deadline=135) as progress:
+                self.assertEqual(self.post.call_args.kwargs['timeout'], 5)
+                clock.return_value = 103
+                progress.phase('Only two seconds remain for progress')
+                self.assertEqual(self.update.call_args.kwargs['timeout'], 2)
+                self.update.reset_mock()
+                clock.return_value = 136
+                progress.finish({'status': 'budget_exhausted'})
+                self.update.assert_not_called()
+
+    def test_expired_loading_budget_does_not_create_a_comment(self):
+        with patch('review_progress.time.monotonic', return_value=100):
+            with ReviewProgress('owner/repo', 1, {}, 'model', deadline=125):
+                pass
+        self.post.assert_not_called()
+
     def test_publish_replaces_loading_and_finish_preserves_result(self):
         with self.progress() as progress:
             progress.publish("Testcase result")

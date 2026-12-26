@@ -26,6 +26,22 @@ def api_response(payload):
 
 
 class ArtifactContextTests(unittest.TestCase):
+    def test_artifact_budget_is_clipped_to_review_preparation_deadline(self):
+        with patch.object(context.time, 'monotonic', return_value=100), patch.object(
+            context.requests, 'get', return_value=api_response({'workflow_runs': []}),
+        ) as get:
+            context.get_artifact_context('owner/repo', self.pr, {}, deadline=102)
+        self.assertEqual(get.call_args.kwargs['timeout'], 2)
+
+    def test_expired_parent_deadline_skips_artifact_requests(self):
+        with patch.object(context.time, 'monotonic', return_value=100), patch.object(
+            context.requests, 'get',
+        ) as get:
+            result = context.get_artifact_context('owner/repo', self.pr, {}, deadline=99)
+        get.assert_not_called()
+        self.assertEqual(result['reports'], [])
+        self.assertIn('time budget', result['notes'][0])
+
     def test_machine_summary_precedes_verbose_logs(self):
         data = archive_bytes({"a-verbose.log": "x" * 1000, "00-summary.json": '{"checks": []}'})
         text = context.read_artifact_zip(data, 60)
